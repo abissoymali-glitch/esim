@@ -3,8 +3,7 @@ import requests
 import time
 import json
 from datetime import datetime, timedelta, timezone
-from threading import Lock
-from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Lock, Thread
 import os
 from collections import defaultdict
 
@@ -22,6 +21,7 @@ CONTAINER_LIMIT = 2
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9,tr;q=0.8",
 }
 
 # ---------- DDoS / RATE LIMIT ----------
@@ -76,7 +76,7 @@ def fetch_esim():
         try:
             r = requests.get(
                 API_URL,
-                headers={**HEADERS, "X-API-Token": API_TOKEN},
+                headers={**HEADERS, "X-API-Token": API_TOKEN, "Origin": "https://esim-sms.com", "Referer": "https://esim-sms.com/"},
                 params={"startDate": start_date, "pageSize": PAGE_SIZE},
                 timeout=10,
             )
@@ -109,7 +109,11 @@ def fetch_container():
 
 def fetch_numberpanel():
     try:
-        r = requests.get(NUMPANEL_URL, headers=HEADERS, timeout=10)
+        r = requests.get(
+            NUMPANEL_URL,
+            headers={**HEADERS, "Origin": "https://numberpanel.tech", "Referer": "https://numberpanel.tech/"},
+            timeout=10,
+        )
         r.raise_for_status()
         data = r.json()
         rows = data if isinstance(data, list) else (data.get("otps") or data.get("messages") or data.get("data") or [])
@@ -134,18 +138,26 @@ def index():
 @app.route("/messages", methods=["GET"])
 def get_messages():
     with lock:
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            f_esim = ex.submit(lambda: [normalize(x) for x in fetch_esim()])
-            f_cont = ex.submit(fetch_container)
-            f_np = ex.submit(fetch_numberpanel)
-            wait([f_esim, f_cont, f_np], timeout=12)
+        results = []
+        res_lock = Lock()
 
-            results = []
-            for f in (f_esim, f_cont, f_np):
-                try:
-                    results.extend(f.result(timeout=0.1))
-                except Exception:
-                    pass
+        def worker(fn):
+            try:
+                data = fn()
+                with res_lock:
+                    results.extend(data)
+            except Exception:
+                pass
+
+        threads = [
+            Thread(target=worker, args=(lambda: [normalize(x) for x in fetch_esim()],)),
+            Thread(target=worker, args=(fetch_container,)),
+            Thread(target=worker, args=(fetch_numberpanel,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=12)
 
         all_otps = dedupe(results)
         all_otps.sort(key=lambda x: x.get("time") or "", reverse=True)
