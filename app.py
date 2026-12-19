@@ -8,7 +8,6 @@ import os
 from collections import defaultdict
 
 app = Flask(__name__)
-app.config["JSON_AS_ASCII"] = False
 app.json.ensure_ascii = False
 
 API_URL = "https://esim-sms.com/api/messages/cdr"
@@ -76,7 +75,6 @@ def get_messages():
                 "message": row.get("message", ""),
                 "otp_id": f'{row.get("number", "")}{int(time.time() * 1000)}',
                 "cli": row.get("cli", ""),
-                "range": row.get("range", ""),
                 "time": row.get("time", ""),
             })
 
@@ -87,8 +85,8 @@ def get_messages():
             "last_time": last_time,
         }
 
-        body = json.dumps(payload, ensure_ascii=False, indent=2)
-        return Response(body, status=200, mimetype="application/json; charset=utf-8")
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(body, status=200, content_type="application/json; charset=utf-8")
 
 @app.route("/health", methods=["GET"])
 def health():
