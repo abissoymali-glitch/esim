@@ -12,7 +12,7 @@ app.json.ensure_ascii = False
 
 API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
-PAGE_SIZE = 200
+PAGE_SIZE = 500
 
 # ---------- DDoS / RATE LIMIT ----------
 RATE_LIMIT_MAX = 30
@@ -48,27 +48,38 @@ def rate_limit_hook():
 # ---------- STATE ----------
 lock = Lock()
 session = requests.Session()
+last_good_rows = []
 
 def fetch_recent():
-    start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for _ in range(2):
+    global last_good_rows
+    start_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for attempt in range(3):
         try:
             response = session.get(
                 API_URL,
                 headers={"X-API-Token": API_TOKEN},
                 params={"startDate": start_date, "pageSize": PAGE_SIZE},
-                timeout=10,
+                timeout=12,
             )
             if response.status_code == 429:
                 time.sleep(int(response.headers.get("Retry-After", 30)))
                 continue
             if response.status_code == 400:
-                return []
+                return last_good_rows
             response.raise_for_status()
-            return response.json()
+            data = response.json()
+            if isinstance(data, list) and data:
+                last_good_rows = data
+                return data
+            elif isinstance(data, dict) and data.get("data"):
+                rows = data["data"]
+                if rows:
+                    last_good_rows = rows
+                return rows
+            time.sleep(1)
         except requests.RequestException:
             time.sleep(1)
-    return []
+    return last_good_rows
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
@@ -84,7 +95,7 @@ def get_messages():
                 "time": row.get("time", ""),
             })
 
-        last_time = rows[0]["time"] if rows else None
+        last_time = rows[0]["time"] if rows and "time" in rows[0] else None
         payload = {
             "meta": {"code": 200, "status": "ok"},
             "data": {"cached": False, "otps": otps},
