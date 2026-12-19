@@ -33,7 +33,7 @@ def _extract_proxies(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 80:
+        if len(out) >= 30:
             break
     return out
 
@@ -42,7 +42,7 @@ def fetch_live_proxies():
     try:
         r = session.get(
             PROXY_API,
-            timeout=3,
+            timeout=2.5,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Accept": "text/plain, */*",
@@ -84,6 +84,14 @@ def _parse_response(response):
     return None
 
 
+def _try_direct(params):
+    try:
+        r = session.get(API_URL, params=params, headers=_headers(), timeout=2.5)
+        return _parse_response(r)
+    except Exception:
+        return None
+
+
 def _try_proxy(proxy, params):
     try:
         r = requests.get(
@@ -91,7 +99,7 @@ def _try_proxy(proxy, params):
             params=params,
             headers=_headers(),
             proxies={"http": proxy, "https": proxy},
-            timeout=3,
+            timeout=2.5,
         )
         return _parse_response(r)
     except Exception:
@@ -101,6 +109,11 @@ def _try_proxy(proxy, params):
 def fetch_recent():
     global last_good_rows
     params = _build_params()
+
+    direct = _try_direct(params)
+    if direct:
+        last_good_rows = direct
+        return direct
 
     proxies = fetch_live_proxies()
     if not proxies:
@@ -120,15 +133,18 @@ def fetch_recent():
             return res
         return None
 
-    with ThreadPoolExecutor(max_workers=25) as pool:
-        futures = [pool.submit(worker, p) for p in proxies]
-        for fut in as_completed(futures, timeout=4.5):
-            try:
-                fut.result(timeout=0)
-            except Exception:
-                continue
-            if stop_event.is_set():
-                break
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(worker, p) for p in proxies[:12]]
+        try:
+            for fut in as_completed(futures, timeout=4.0):
+                try:
+                    fut.result(timeout=0)
+                except Exception:
+                    continue
+                if stop_event.is_set():
+                    break
+        except Exception:
+            pass
 
     rows = result_holder["rows"]
     if rows:
