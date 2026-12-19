@@ -25,6 +25,8 @@ PROXY_SOURCES = [
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all",
+    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+    "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
 ]
 
 HEADERS = {
@@ -59,10 +61,9 @@ def rate_limit_hook():
 # ---------- PROXY POOL ----------
 proxy_lock = Lock()
 proxy_pool = []
-proxy_updated = 0
 
 def refresh_proxies():
-    global proxy_pool, proxy_updated
+    global proxy_pool
     found = set()
     for src in PROXY_SOURCES:
         try:
@@ -77,7 +78,6 @@ def refresh_proxies():
     if found:
         with proxy_lock:
             proxy_pool = list(found)
-            proxy_updated = time.time()
 
 def get_proxy():
     with proxy_lock:
@@ -93,7 +93,7 @@ def get_proxy():
 
 # ---------- STATE ----------
 state_lock = Lock()
-cache = {"otps": [], "last_time": None, "updated": None, "sources": {}}
+cache = {"otps": [], "last_time": None, "updated": None}
 last_good_esim = []
 
 def normalize(row):
@@ -105,7 +105,7 @@ def normalize(row):
             "number": str(num),
             "message": str(row.get("message") or row.get("text") or row.get("sms") or ""),
             "otp_id": str(row.get("otp_id") or row.get("id") or f'{num}{int(time.time() * 1000)}'),
-            "cli": str(row.get("cli") or row.get("service") or row.get("app") or ""),
+            "cli": str(row.get("cli") or row.get("service") or row.get("platform") or row.get("app") or ""),
             "time": str(row.get("time") or row.get("created_at") or row.get("date") or ""),
         }
     except Exception:
@@ -128,7 +128,6 @@ def fetch_esim_via_proxy():
                 timeout=6,
             )
             if r.status_code == 403:
-                # IP blocked → başka proxy dene
                 continue
             if r.status_code == 400:
                 return list(last_good_esim)
@@ -174,16 +173,14 @@ def fetch_numberpanel():
 def refresh_cache():
     results = {"esim": [], "container": [], "numberpanel": []}
     res_lock = Lock()
-    errors = {}
 
     def worker(name, fn):
         try:
             data = fn()
             with res_lock:
                 results[name] = data if isinstance(data, list) else []
-        except Exception as e:
+        except Exception:
             with res_lock:
-                errors[name] = str(e)
                 results[name] = []
 
     def run_esim():
@@ -197,7 +194,7 @@ def refresh_cache():
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=8)
+        t.join(timeout=6)
 
     all_raw = results["esim"] + results["container"] + results["numberpanel"]
     seen = set()
@@ -215,9 +212,6 @@ def refresh_cache():
         cache["otps"] = deduped
         cache["last_time"] = deduped[0]["time"] if deduped else None
         cache["updated"] = time.time()
-        cache["sources"] = {k: len(v) for k, v in results.items()}
-        if errors:
-            cache["sources"]["errors"] = errors
 
 def background_loop():
     refresh_proxies()
@@ -226,7 +220,7 @@ def background_loop():
             refresh_cache()
         except Exception:
             traceback.print_exc()
-        time.sleep(5)
+        time.sleep(4)
 
 Thread(target=background_loop, daemon=True).start()
 
@@ -246,49 +240,17 @@ def get_messages():
             traceback.print_exc()
 
     with state_lock:
-        age = round(time.time() - cache["updated"], 1) if cache["updated"] else None
         payload = {
             "meta": {"code": 200, "status": "ok"},
             "data": {
                 "cached": True,
-                "cache_age": age,
-                "proxy_count": len(proxy_pool),
-                "sources": cache["sources"],
+                "cache_age": round(time.time() - cache["updated"], 1) if cache["updated"] else None,
                 "otps": cache["otps"],
             },
             "last_time": cache["last_time"],
         }
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     return Response(body, status=200, content_type="application/json; charset=utf-8")
-
-@app.route("/debug")
-def debug():
-    px = get_proxy()
-    out = {"proxy": px, "proxy_count": len(proxy_pool)}
-    try:
-        start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        r = requests.get(
-            API_URL,
-            headers={**HEADERS, "X-API-Token": API_TOKEN},
-            params={"startDate": start_date, "pageSize": PAGE_SIZE},
-            proxies={"http": f"http://{px}", "https": f"http://{px}"} if px else None,
-            timeout=8,
-        )
-        out["esim"] = {"status": r.status_code, "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text[:300]}
-    except Exception as e:
-        out["esim"] = {"error": str(e)}
-    try:
-        r = requests.get(CONTAINER_URL, headers=HEADERS, timeout=5)
-        out["container"] = {"status": r.status_code}
-    except Exception as e:
-        out["container"] = {"error": str(e)}
-    try:
-        r = requests.get(NUMPANEL_URL, headers=HEADERS, timeout=5)
-        out["numberpanel"] = {"status": r.status_code, "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text[:300]}
-    except Exception as e:
-        out["numberpanel"] = {"error": str(e)}
-    return Response(json.dumps(out, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
-                    status=200, content_type="application/json; charset=utf-8")
 
 @app.route("/health")
 def health():
