@@ -163,7 +163,6 @@ def background_loop():
             pass
         time.sleep(5)
 
-# Startup'ta sadece arka plan thread'i başlat, bloklama yapma
 Thread(target=background_loop, daemon=True).start()
 
 @app.route("/")
