@@ -1,5 +1,4 @@
 import json
-import time as time_module
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -50,15 +49,13 @@ def _to_iso(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-def _normalize(number, message, otp_id, cli, time_value):
+def _make_record(number, message, time_value):
     dt = _parse_time(time_value)
     if dt is None:
         dt = datetime.now(timezone.utc)
     return {
         "number": "" if number is None else str(number),
         "message": "" if message is None else str(message),
-        "otp_id": "" if otp_id is None else str(otp_id),
-        "cli": "" if cli is None else str(cli),
         "time": _to_iso(dt),
         "_dt": dt,
     }
@@ -81,15 +78,7 @@ def _fetch_a():
         for item in items:
             if not isinstance(item, dict):
                 continue
-            out.append(
-                _normalize(
-                    item.get("number"),
-                    item.get("message"),
-                    None,
-                    item.get("cli"),
-                    item.get("time"),
-                )
-            )
+            out.append(_make_record(item.get("number"), item.get("message"), item.get("time")))
         return out
     except Exception:
         return []
@@ -116,15 +105,7 @@ def _fetch_b():
         parsed.sort(key=lambda x: x[0], reverse=True)
         out = []
         for dt, item in parsed[:2]:
-            out.append(
-                _normalize(
-                    item.get("number"),
-                    item.get("sms"),
-                    item.get("id"),
-                    item.get("platform"),
-                    item.get("time"),
-                )
-            )
+            out.append(_make_record(item.get("number"), item.get("sms"), item.get("time")))
         return out
     except Exception:
         return []
@@ -166,23 +147,8 @@ def _fetch_c():
         for item in otps[:2]:
             if not isinstance(item, dict):
                 continue
-            out.append(
-                _normalize(
-                    item.get("number"),
-                    item.get("message"),
-                    item.get("otp_id"),
-                    item.get("cli") or item.get("platform"),
-                    item.get("time"),
-                )
-            )
+            out.append(_make_record(item.get("number"), item.get("message"), item.get("time")))
         return out
-    except Exception:
-        return []
-
-
-def _fetch_safe(fn):
-    try:
-        return fn()
     except Exception:
         return []
 
@@ -190,7 +156,7 @@ def _fetch_safe(fn):
 def _collect_all():
     results = []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(_fetch_safe, fn) for fn in (_fetch_a, _fetch_b, _fetch_c)]
+        futures = [pool.submit(fn) for fn in (_fetch_a, _fetch_b, _fetch_c)]
         for fut in futures:
             try:
                 results.extend(fut.result(timeout=4))
@@ -203,19 +169,13 @@ def _dedupe_and_sort(items):
     seen = set()
     unique = []
     for item in items:
-        key = (item.get("number", ""), item.get("message", ""), item.get("time", ""))
+        key = (item.get("number", ""), item.get("message", ""))
         if key in seen:
             continue
         seen.add(key)
         unique.append(item)
 
-    def sort_key(item):
-        dt = item.get("_dt")
-        if dt is None:
-            return (0, datetime.min.replace(tzinfo=timezone.utc))
-        return (1, dt)
-
-    unique.sort(key=sort_key, reverse=True)
+    unique.sort(key=lambda x: x.get("_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
     return unique
 
 
@@ -223,9 +183,6 @@ def _strip_internal(item):
     return {
         "number": item.get("number", ""),
         "message": item.get("message", ""),
-        "otp_id": item.get("otp_id", ""),
-        "cli": item.get("cli", ""),
-        "time": item.get("time", ""),
     }
 
 
@@ -253,28 +210,6 @@ def health():
     return _json_response({"status": "ok"})
 
 
-@app.route("/debug", methods=["GET"])
-def debug():
-    out = {}
-    for name, fn in (("source_a", _fetch_a), ("source_b", _fetch_b), ("source_c", _fetch_c)):
-        t0 = time_module.time()
-        try:
-            data = fn()
-            out[name] = {
-                "ok": True,
-                "count": len(data),
-                "elapsed_ms": int((time_module.time() - t0) * 1000),
-                "sample": data[:2],
-            }
-        except Exception as e:
-            out[name] = {
-                "ok": False,
-                "error": str(e),
-                "elapsed_ms": int((time_module.time() - t0) * 1000),
-            }
-    return _json_response(out)
-
-
 @app.route("/messages", methods=["GET"])
 def messages():
     try:
@@ -284,9 +219,7 @@ def messages():
     except Exception:
         otps = []
 
-    last_time = otps[0]["time"] if otps else None
-    if last_time == "":
-        last_time = None
+    last_time = merged[0]["time"] if merged else None if not merged else merged[0].get("time")
 
     payload = {
         "meta": {"code": 200, "status": "ok"},
