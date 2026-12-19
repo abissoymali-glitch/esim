@@ -24,9 +24,9 @@ _HEADERS = {
     "Pragma": "no-cache",
 }
 
-# ---------- STATE ----------
 _lock = threading.Lock()
 _cache = {"otps": [], "last_time": None, "updated": 0.0}
+_last_esim = []  # esim'den gelen son başarılı mesajlar
 _refreshing = False
 
 def _rows_from(data):
@@ -54,6 +54,7 @@ def _norm(row):
         return None
 
 def _get_esim():
+    global _last_esim
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         r = requests.get(
@@ -63,17 +64,25 @@ def _get_esim():
             timeout=4,
         )
         if r.status_code == 403:
-            return []
+            return _last_esim
         r.raise_for_status()
-        return _rows_from(r.json())
+        rows = _rows_from(r.json())
+        if rows:
+            # 24 saat filtresi
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+            rows = [x for x in rows if (x.get("time") or "") >= cutoff]
+            _last_esim = rows
+            return rows
+        return _last_esim
     except Exception:
-        return []
+        return _last_esim
 
 def _get_cont():
     try:
         r = requests.get(_NUM_CONT, headers=_HEADERS, params={"_": int(time.time())}, timeout=4)
         r.raise_for_status()
         rows = _rows_from(r.json())
+        # yeniden eskiye sırala, ilk 2
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
         return rows[:_NUM_LIM]
     except Exception:
@@ -127,13 +136,12 @@ def _refresh_async():
     threading.Thread(target=run, daemon=True).start()
 
 def _bg_loop():
-    # başlangıçta bir kez çek
     try:
         _do_refresh()
     except Exception:
         pass
     while True:
-        time.sleep(4)
+        time.sleep(3)
         try:
             _do_refresh()
         except Exception:
@@ -149,7 +157,7 @@ def index():
 def messages():
     with _lock:
         age = time.time() - _cache["updated"] if _cache["updated"] else 999
-    if age > 3:
+    if age > 2:
         _refresh_async()
     with _lock:
         payload = {
@@ -165,4 +173,4 @@ def health():
     return jsonify({"status": "ok"})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True) 
