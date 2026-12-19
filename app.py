@@ -33,7 +33,7 @@ def _extract_proxies(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 30:
+        if len(out) >= 150:
             break
     return out
 
@@ -42,7 +42,7 @@ def fetch_live_proxies():
     try:
         r = session.get(
             PROXY_API,
-            timeout=2.5,
+            timeout=3.5,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Accept": "text/plain, */*",
@@ -84,14 +84,6 @@ def _parse_response(response):
     return None
 
 
-def _try_direct(params):
-    try:
-        r = session.get(API_URL, params=params, headers=_headers(), timeout=2.5)
-        return _parse_response(r)
-    except Exception:
-        return None
-
-
 def _try_proxy(proxy, params):
     try:
         r = requests.get(
@@ -99,7 +91,7 @@ def _try_proxy(proxy, params):
             params=params,
             headers=_headers(),
             proxies={"http": proxy, "https": proxy},
-            timeout=2.5,
+            timeout=3.5,
         )
         return _parse_response(r)
     except Exception:
@@ -109,11 +101,6 @@ def _try_proxy(proxy, params):
 def fetch_recent():
     global last_good_rows
     params = _build_params()
-
-    direct = _try_direct(params)
-    if direct:
-        last_good_rows = direct
-        return direct
 
     proxies = fetch_live_proxies()
     if not proxies:
@@ -133,10 +120,10 @@ def fetch_recent():
             return res
         return None
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(worker, p) for p in proxies[:12]]
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        futures = [pool.submit(worker, p) for p in proxies]
         try:
-            for fut in as_completed(futures, timeout=4.0):
+            for fut in as_completed(futures, timeout=7.5):
                 try:
                     fut.result(timeout=0)
                 except Exception:
