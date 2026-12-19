@@ -3,7 +3,6 @@ import requests
 import time
 import json
 import os
-import traceback
 import random
 import re
 from datetime import datetime, timedelta, timezone
@@ -17,11 +16,12 @@ API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 
-CONTAINER_URL = "http://194.238.28.236:8000/container"
-NUMPANEL_URL = "https://numberpanel.tech/api/otp?count=2"
-CONTAINER_LIMIT = 2
+# kaynak adları kodun içinde kalabilir ama çıktıda görünmez
+_NUM_OTP = "https://numberpanel.tech/api/otp?count=2"
+_NUM_CONT = "http://194.238.28.236:8000/container"
+_NUM_LIM = 2
 
-PROXY_SOURCES = [
+_PROXY_SRC = [
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all",
@@ -29,45 +29,45 @@ PROXY_SOURCES = [
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
 ]
 
-HEADERS = {
+_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
 }
 
 # ---------- DDoS / RATE LIMIT ----------
-RATE_LIMIT_MAX = 60
-RATE_LIMIT_WINDOW = 60
-rate_buckets = defaultdict(list)
-rate_lock = Lock()
+_RATE_MAX, _RATE_WIN = 60, 60
+_rb = defaultdict(list)
+_rlock = Lock()
 
-def is_rate_limited(ip):
+def _limited(ip):
     now = time.time()
-    with rate_lock:
-        bucket = rate_buckets[ip]
-        bucket[:] = [t for t in bucket if now - t < RATE_LIMIT_WINDOW]
-        if len(bucket) >= RATE_LIMIT_MAX:
+    with _rlock:
+        b = _rb[ip]
+        b[:] = [t for t in b if now - t < _RATE_WIN]
+        if len(b) >= _RATE_MAX:
             return True
-        bucket.append(now)
+        b.append(now)
         return False
 
 @app.before_request
-def rate_limit_hook():
+def _rate_hook():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
     if ip in ("127.0.0.1", "localhost", "?"):
         return
-    if is_rate_limited(ip):
+    if _limited(ip):
         return jsonify({"error": "rate limit exceeded"}), 429
 
 # ---------- PROXY POOL ----------
-proxy_lock = Lock()
-proxy_pool = []
+_plock = Lock()
+_pool = []
+_good = []  # çalıştığı bilinen proxy'ler önce denenir
 
-def refresh_proxies():
-    global proxy_pool
+def _refresh_proxies():
+    global _pool
     found = set()
-    for src in PROXY_SOURCES:
+    for src in _PROXY_SRC:
         try:
-            r = requests.get(src, timeout=10, headers=HEADERS)
+            r = requests.get(src, timeout=8, headers=_HEADERS)
             r.raise_for_status()
             for line in r.text.splitlines():
                 line = line.strip()
@@ -76,27 +76,32 @@ def refresh_proxies():
         except Exception:
             continue
     if found:
-        with proxy_lock:
-            proxy_pool = list(found)
+        with _plock:
+            _pool = list(found)
 
-def get_proxy():
-    with proxy_lock:
-        pool = list(proxy_pool)
+def _pick_proxy():
+    with _plock:
+        if _good:
+            return random.choice(_good)
+        pool = list(_pool)
     if not pool:
-        refresh_proxies()
-        with proxy_lock:
-            pool = list(proxy_pool)
+        _refresh_proxies()
+        with _plock:
+            pool = list(_pool)
     if not pool:
         return None
     random.shuffle(pool)
     return pool[0]
 
-# ---------- STATE ----------
-state_lock = Lock()
-cache = {"otps": [], "last_time": None, "updated": None}
-last_good_esim = []
+def _mark_good(px):
+    with _plock:
+        if px not in _good:
+            _good.append(px)
+            if len(_good) > 20:
+                _good.pop(0)
 
-def normalize(row):
+# ---------- HELPERS ----------
+def _norm(row):
     try:
         if not isinstance(row, dict):
             return None
@@ -111,144 +116,108 @@ def normalize(row):
     except Exception:
         return None
 
-def fetch_esim_via_proxy():
-    global last_good_esim
+def _rows_from(data):
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        rows = data.get("data") or data.get("messages") or data.get("otps") or []
+    else:
+        rows = []
+    return rows if isinstance(rows, list) else []
+
+def _get_esim():
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     params = {"startDate": start_date, "pageSize": PAGE_SIZE}
-    for _ in range(12):
-        px = get_proxy()
+    for _ in range(6):
+        px = _pick_proxy()
         if not px:
             break
         try:
             r = requests.get(
                 API_URL,
-                headers={**HEADERS, "X-API-Token": API_TOKEN},
+                headers={**_HEADERS, "X-API-Token": API_TOKEN},
                 params=params,
                 proxies={"http": f"http://{px}", "https": f"http://{px}"},
-                timeout=5,
+                timeout=4,
             )
             if r.status_code == 403:
                 continue
-            if r.status_code == 400:
-                return list(last_good_esim)
             r.raise_for_status()
-            data = r.json()
-            rows = data if isinstance(data, list) else (data.get("data") if isinstance(data, dict) else [])
-            if not isinstance(rows, list):
-                rows = []
-            if rows:
-                last_good_esim = rows
-            return list(last_good_esim)
+            _mark_good(px)
+            return _rows_from(r.json())
         except Exception:
             continue
-    return list(last_good_esim)
+    return []
 
-def fetch_container():
+def _get_cont():
     try:
-        r = requests.get(CONTAINER_URL, headers=HEADERS, timeout=5)
+        r = requests.get(_NUM_CONT, headers=_HEADERS, timeout=4)
         r.raise_for_status()
-        data = r.json()
-        rows = data if isinstance(data, list) else (data.get("messages") or data.get("otps") or data.get("data") or [])
-        if not isinstance(rows, list):
-            rows = []
+        rows = _rows_from(r.json())
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
-        out = [normalize(x) for x in rows[:CONTAINER_LIMIT]]
-        return [x for x in out if x]
+        return rows[:_NUM_LIM]
     except Exception:
         return []
 
-def fetch_numberpanel():
+def _get_num():
     try:
-        r = requests.get(NUMPANEL_URL, headers=HEADERS, timeout=5)
+        r = requests.get(_NUM_OTP, headers=_HEADERS, timeout=4)
         r.raise_for_status()
-        data = r.json()
-        rows = data if isinstance(data, list) else (data.get("otps") or data.get("messages") or data.get("data") or [])
-        if not isinstance(rows, list):
-            rows = []
-        out = [normalize(x) for x in rows]
-        return [x for x in out if x]
+        rows = _rows_from(r.json())
+        return rows[:_NUM_LIM]
     except Exception:
         return []
 
-def refresh_cache():
-    results = {"esim": [], "container": [], "numberpanel": []}
-    res_lock = Lock()
+def _collect_all():
+    out = []
+    lk = Lock()
 
-    def worker(name, fn):
+    def w(fn):
         try:
             data = fn()
-            with res_lock:
-                results[name] = data if isinstance(data, list) else []
+            with lk:
+                out.extend(data)
         except Exception:
-            with res_lock:
-                results[name] = []
+            pass
 
-    def run_esim():
-        return [x for x in (normalize(y) for y in fetch_esim_via_proxy()) if x]
-
-    threads = [
-        Thread(target=worker, args=("esim", run_esim)),
-        Thread(target=worker, args=("container", fetch_container)),
-        Thread(target=worker, args=("numberpanel", fetch_numberpanel)),
+    ts = [
+        Thread(target=w, args=(_get_esim,)),
+        Thread(target=w, args=(_get_cont,)),
+        Thread(target=w, args=(_get_num,)),
     ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=6)
+    for t in ts: t.start()
+    for t in ts: t.join(timeout=5)
 
-    all_raw = results["esim"] + results["container"] + results["numberpanel"]
     seen = set()
-    deduped = []
-    for o in all_raw:
-        if not o:
+    res = []
+    for row in out:
+        n = _norm(row)
+        if not n:
             continue
-        k = (o["number"], o["message"], o["time"])
-        if k not in seen:
-            seen.add(k)
-            deduped.append(o)
-    deduped.sort(key=lambda x: x.get("time") or "", reverse=True)
+        k = (n["number"], n["message"], n["time"])
+        if k in seen:
+            continue
+        seen.add(k)
+        res.append(n)
+    res.sort(key=lambda x: x["time"] or "", reverse=True)
+    return res
 
-    with state_lock:
-        cache["otps"] = deduped
-        cache["last_time"] = deduped[0]["time"] if deduped else None
-        cache["updated"] = time.time()
+# proxy listesini arka planda yenile
+Thread(target=lambda: (_refresh_proxies(), time.sleep(60)) and None, daemon=True).start()
 
-def background_loop():
-    refresh_proxies()
-    while True:
-        try:
-            refresh_cache()
-        except Exception:
-            traceback.print_exc()
-        time.sleep(3)
-
-Thread(target=background_loop, daemon=True).start()
-
+# ---------- ROUTES ----------
 @app.route("/")
 def index():
     return jsonify({"status": "ok", "endpoint": "/messages"})
 
-@app.route("/messages", methods=["GET"])
-def get_messages():
-    with state_lock:
-        empty = not cache["otps"] or cache["updated"] is None
-
-    if empty:
-        try:
-            refresh_cache()
-        except Exception:
-            traceback.print_exc()
-
-    with state_lock:
-        payload = {
-            "meta": {"code": 200, "status": "ok"},
-            "data": {
-                "cached": True,
-                "cache_age": round(time.time() - cache["updated"], 1) if cache["updated"] else None,
-                "otps": cache["otps"],
-            },
-            "last_time": cache["last_time"],
-        }
+@app.route("/messages")
+def messages():
+    otps = _collect_all()
+    payload = {
+        "meta": {"code": 200, "status": "ok"},
+        "data": {"cached": False, "otps": otps},
+        "last_time": otps[0]["time"] if otps else None,
+    }
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     return Response(body, status=200, content_type="application/json; charset=utf-8")
 
