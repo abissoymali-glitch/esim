@@ -4,6 +4,7 @@ import time
 import json
 from datetime import datetime, timedelta, timezone
 from threading import Lock
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from collections import defaultdict
 
@@ -51,14 +52,14 @@ def rate_limit_hook():
 
 # ---------- STATE ----------
 lock = Lock()
-session = requests.Session()
 last_good_rows = []
 
 def normalize(row):
+    num = row.get("number") or row.get("phone") or ""
     return {
-        "number": row.get("number") or row.get("phone") or "",
+        "number": num,
         "message": row.get("message") or row.get("text") or row.get("sms") or "",
-        "otp_id": row.get("otp_id") or row.get("id") or f'{(row.get("number") or row.get("phone") or "")}{int(time.time() * 1000)}',
+        "otp_id": row.get("otp_id") or row.get("id") or f'{num}{int(time.time() * 1000)}',
         "cli": row.get("cli") or row.get("service") or row.get("app") or "",
         "time": row.get("time") or row.get("created_at") or row.get("date") or "",
     }
@@ -66,16 +67,16 @@ def normalize(row):
 def fetch_esim():
     global last_good_rows
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for _ in range(3):
+    for _ in range(2):
         try:
-            r = session.get(
+            r = requests.get(
                 API_URL,
                 headers={"X-API-Token": API_TOKEN},
                 params={"startDate": start_date, "pageSize": PAGE_SIZE},
-                timeout=12,
+                timeout=6,
             )
             if r.status_code == 429:
-                time.sleep(int(r.headers.get("Retry-After", 30)))
+                time.sleep(2)
                 continue
             if r.status_code == 400:
                 return last_good_rows
@@ -87,20 +88,15 @@ def fetch_esim():
                 return rows
             return last_good_rows
         except requests.RequestException:
-            time.sleep(1)
+            time.sleep(0.5)
     return last_good_rows
 
 def fetch_container():
     try:
-        r = session.get(CONTAINER_URL, timeout=10)
+        r = requests.get(CONTAINER_URL, timeout=6)
         r.raise_for_status()
         data = r.json()
-        if isinstance(data, list):
-            rows = data
-        elif isinstance(data, dict):
-            rows = data.get("messages") or data.get("otps") or data.get("data") or []
-        else:
-            rows = []
+        rows = data if isinstance(data, list) else (data.get("messages") or data.get("otps") or data.get("data") or [])
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
         return [normalize(x) for x in rows[:CONTAINER_LIMIT]]
     except Exception:
@@ -108,15 +104,10 @@ def fetch_container():
 
 def fetch_numberpanel():
     try:
-        r = session.get(NUMPANEL_URL, timeout=10)
+        r = requests.get(NUMPANEL_URL, timeout=6)
         r.raise_for_status()
         data = r.json()
-        if isinstance(data, list):
-            rows = data
-        elif isinstance(data, dict):
-            rows = data.get("otps") or data.get("messages") or data.get("data") or []
-        else:
-            rows = []
+        rows = data if isinstance(data, list) else (data.get("otps") or data.get("messages") or data.get("data") or [])
         return [normalize(x) for x in rows]
     except Exception:
         return []
@@ -131,14 +122,27 @@ def dedupe(otps):
             out.append(o)
     return out
 
+@app.route("/")
+def index():
+    return jsonify({"status": "ok", "endpoint": "/messages"})
+
 @app.route("/messages", methods=["GET"])
 def get_messages():
     with lock:
-        esim_otps = [normalize(r) for r in fetch_esim()]
-        container_otps = fetch_container()
-        numberpanel_otps = fetch_numberpanel()
+        results = []
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [
+                ex.submit(fetch_container),
+                ex.submit(fetch_numberpanel),
+                ex.submit(lambda: [normalize(x) for x in fetch_esim()]),
+            ]
+            for f in as_completed(futs, timeout=9):
+                try:
+                    results.extend(f.result())
+                except Exception:
+                    pass
 
-        all_otps = dedupe(container_otps + numberpanel_otps + esim_otps)
+        all_otps = dedupe(results)
         last_time = max((o["time"] for o in all_otps if o["time"]), default=None)
 
         payload = {
