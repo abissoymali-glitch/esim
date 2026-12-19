@@ -14,6 +14,10 @@ API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 
+CONTAINER_URL = "http://194.238.28.236:8000/container"
+NUMPANEL_URL = "https://numberpanel.tech/api/otp?count=2"
+CONTAINER_LIMIT = 2
+
 # ---------- DDoS / RATE LIMIT ----------
 RATE_LIMIT_MAX = 30
 RATE_LIMIT_WINDOW = 60
@@ -50,55 +54,96 @@ lock = Lock()
 session = requests.Session()
 last_good_rows = []
 
-def fetch_recent():
+def normalize(row):
+    return {
+        "number": row.get("number") or row.get("phone") or "",
+        "message": row.get("message") or row.get("text") or row.get("sms") or "",
+        "otp_id": row.get("otp_id") or row.get("id") or f'{(row.get("number") or row.get("phone") or "")}{int(time.time() * 1000)}',
+        "cli": row.get("cli") or row.get("service") or row.get("app") or "",
+        "time": row.get("time") or row.get("created_at") or row.get("date") or "",
+    }
+
+def fetch_esim():
     global last_good_rows
-    start_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for attempt in range(3):
+    start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for _ in range(3):
         try:
-            response = session.get(
+            r = session.get(
                 API_URL,
                 headers={"X-API-Token": API_TOKEN},
                 params={"startDate": start_date, "pageSize": PAGE_SIZE},
                 timeout=12,
             )
-            if response.status_code == 429:
-                time.sleep(int(response.headers.get("Retry-After", 30)))
+            if r.status_code == 429:
+                time.sleep(int(r.headers.get("Retry-After", 30)))
                 continue
-            if response.status_code == 400:
+            if r.status_code == 400:
                 return last_good_rows
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, list) and data:
-                last_good_rows = data
-                return data
-            elif isinstance(data, dict) and data.get("data"):
-                rows = data["data"]
-                if rows:
-                    last_good_rows = rows
+            r.raise_for_status()
+            data = r.json()
+            rows = data if isinstance(data, list) else data.get("data") or []
+            if rows:
+                last_good_rows = rows
                 return rows
-            time.sleep(1)
+            return last_good_rows
         except requests.RequestException:
             time.sleep(1)
     return last_good_rows
 
+def fetch_container():
+    try:
+        r = session.get(CONTAINER_URL, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict):
+            rows = data.get("messages") or data.get("otps") or data.get("data") or []
+        else:
+            rows = []
+        rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
+        return [normalize(x) for x in rows[:CONTAINER_LIMIT]]
+    except Exception:
+        return []
+
+def fetch_numberpanel():
+    try:
+        r = session.get(NUMPANEL_URL, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict):
+            rows = data.get("otps") or data.get("messages") or data.get("data") or []
+        else:
+            rows = []
+        return [normalize(x) for x in rows]
+    except Exception:
+        return []
+
+def dedupe(otps):
+    seen = set()
+    out = []
+    for o in otps:
+        k = (o["number"], o["message"], o["time"])
+        if k not in seen:
+            seen.add(k)
+            out.append(o)
+    return out
+
 @app.route("/messages", methods=["GET"])
 def get_messages():
     with lock:
-        rows = fetch_recent()
-        otps = []
-        for row in rows:
-            otps.append({
-                "number": row.get("number", ""),
-                "message": row.get("message", ""),
-                "otp_id": f'{row.get("number", "")}{int(time.time() * 1000)}',
-                "cli": row.get("cli", ""),
-                "time": row.get("time", ""),
-            })
+        esim_otps = [normalize(r) for r in fetch_esim()]
+        container_otps = fetch_container()
+        numberpanel_otps = fetch_numberpanel()
 
-        last_time = rows[0]["time"] if rows and "time" in rows[0] else None
+        all_otps = dedupe(container_otps + numberpanel_otps + esim_otps)
+        last_time = max((o["time"] for o in all_otps if o["time"]), default=None)
+
         payload = {
             "meta": {"code": 200, "status": "ok"},
-            "data": {"cached": False, "otps": otps},
+            "data": {"cached": False, "otps": all_otps},
             "last_time": last_time,
         }
 
