@@ -1,5 +1,6 @@
 import json
-from concurrent.futures import ThreadPoolExecutor, wait
+import time as time_module
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -13,13 +14,6 @@ SOURCE_B_URL = "http://194.238.28.236:8000/container"
 SOURCE_C_URL = "https://numberpanel.tech/api/otp?count=2"
 
 REQUEST_TIMEOUT = 4
-TOTAL_WAIT = 5
-
-DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
-}
 
 
 def _iso_now_minus_24h():
@@ -58,21 +52,26 @@ def _to_iso(dt):
 
 def _normalize(number, message, otp_id, cli, time_value):
     dt = _parse_time(time_value)
+    if dt is None:
+        dt = datetime.now(timezone.utc)
     return {
         "number": "" if number is None else str(number),
         "message": "" if message is None else str(message),
         "otp_id": "" if otp_id is None else str(otp_id),
         "cli": "" if cli is None else str(cli),
-        "time": _to_iso(dt) if dt is not None else ("" if time_value is None else str(time_value)),
+        "time": _to_iso(dt),
         "_dt": dt,
     }
 
 
 def _fetch_a():
     try:
+        headers = {
+            "X-API-Token": SOURCE_A_TOKEN,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json",
+        }
         params = {"startDate": _iso_now_minus_24h(), "pageSize": 500}
-        headers = dict(DEFAULT_HEADERS)
-        headers["X-API-Token"] = SOURCE_A_TOKEN
         resp = requests.get(SOURCE_A_URL, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             return []
@@ -98,7 +97,11 @@ def _fetch_a():
 
 def _fetch_b():
     try:
-        resp = requests.get(SOURCE_B_URL, headers=DEFAULT_HEADERS, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(
+            SOURCE_B_URL,
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+            timeout=REQUEST_TIMEOUT,
+        )
         if resp.status_code != 200:
             return []
         payload = resp.json()
@@ -108,12 +111,9 @@ def _fetch_b():
         for item in payload:
             if not isinstance(item, dict):
                 continue
-            dt = _parse_time(item.get("time"))
+            dt = _parse_time(item.get("time")) or datetime.now(timezone.utc)
             parsed.append((dt, item))
-        parsed.sort(
-            key=lambda x: (x[0] is not None, x[0] if x[0] is not None else datetime.min.replace(tzinfo=timezone.utc)),
-            reverse=True,
-        )
+        parsed.sort(key=lambda x: x[0], reverse=True)
         out = []
         for dt, item in parsed[:2]:
             out.append(
@@ -139,6 +139,8 @@ def _extract_otps(payload):
                 return otps
         if isinstance(payload.get("otps"), list):
             return payload.get("otps")
+        if isinstance(data, list):
+            return data
     if isinstance(payload, list):
         return payload
     return []
@@ -146,7 +148,16 @@ def _extract_otps(payload):
 
 def _fetch_c():
     try:
-        resp = requests.get(SOURCE_C_URL, headers=DEFAULT_HEADERS, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(
+            SOURCE_C_URL,
+            headers={
+                "Accept": "application/json, text/plain, */*",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer": "https://numberpanel.tech/",
+                "Origin": "https://numberpanel.tech",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
         if resp.status_code != 200:
             return []
         payload = resp.json()
@@ -160,7 +171,7 @@ def _fetch_c():
                     item.get("number"),
                     item.get("message"),
                     item.get("otp_id"),
-                    None,
+                    item.get("cli") or item.get("platform"),
                     item.get("time"),
                 )
             )
@@ -169,18 +180,20 @@ def _fetch_c():
         return []
 
 
+def _fetch_safe(fn):
+    try:
+        return fn()
+    except Exception:
+        return []
+
+
 def _collect_all():
     results = []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [
-            pool.submit(_fetch_a),
-            pool.submit(_fetch_b),
-            pool.submit(_fetch_c),
-        ]
-        done, _ = wait(futures, timeout=TOTAL_WAIT)
-        for fut in done:
+        futures = [pool.submit(_fetch_safe, fn) for fn in (_fetch_a, _fetch_b, _fetch_c)]
+        for fut in futures:
             try:
-                results.extend(fut.result(timeout=0))
+                results.extend(fut.result(timeout=4))
             except Exception:
                 continue
     return results
@@ -238,6 +251,28 @@ def index():
 @app.route("/health", methods=["GET"])
 def health():
     return _json_response({"status": "ok"})
+
+
+@app.route("/debug", methods=["GET"])
+def debug():
+    out = {}
+    for name, fn in (("source_a", _fetch_a), ("source_b", _fetch_b), ("source_c", _fetch_c)):
+        t0 = time_module.time()
+        try:
+            data = fn()
+            out[name] = {
+                "ok": True,
+                "count": len(data),
+                "elapsed_ms": int((time_module.time() - t0) * 1000),
+                "sample": data[:2],
+            }
+        except Exception as e:
+            out[name] = {
+                "ok": False,
+                "error": str(e),
+                "elapsed_ms": int((time_module.time() - t0) * 1000),
+            }
+    return _json_response(out)
 
 
 @app.route("/messages", methods=["GET"])
