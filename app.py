@@ -15,6 +15,12 @@ SOURCE_C_URL = "https://numberpanel.tech/api/otp?count=2"
 REQUEST_TIMEOUT = 4
 TOTAL_WAIT = 5
 
+DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
+}
+
 
 def _iso_now_minus_24h():
     now = datetime.now(timezone.utc)
@@ -23,7 +29,7 @@ def _iso_now_minus_24h():
 
 
 def _parse_time(value):
-    if not value:
+    if value is None or value == "":
         return None
     if isinstance(value, (int, float)):
         try:
@@ -65,7 +71,8 @@ def _normalize(number, message, otp_id, cli, time_value):
 def _fetch_a():
     try:
         params = {"startDate": _iso_now_minus_24h(), "pageSize": 500}
-        headers = {"X-API-Token": SOURCE_A_TOKEN}
+        headers = dict(DEFAULT_HEADERS)
+        headers["X-API-Token"] = SOURCE_A_TOKEN
         resp = requests.get(SOURCE_A_URL, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             return []
@@ -73,6 +80,8 @@ def _fetch_a():
         items = payload.get("data") or []
         out = []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             out.append(
                 _normalize(
                     item.get("number"),
@@ -89,7 +98,7 @@ def _fetch_a():
 
 def _fetch_b():
     try:
-        resp = requests.get(SOURCE_B_URL, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(SOURCE_B_URL, headers=DEFAULT_HEADERS, timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             return []
         payload = resp.json()
@@ -101,7 +110,10 @@ def _fetch_b():
                 continue
             dt = _parse_time(item.get("time"))
             parsed.append((dt, item))
-        parsed.sort(key=lambda x: (x[0] is not None, x[0]), reverse=True)
+        parsed.sort(
+            key=lambda x: (x[0] is not None, x[0] if x[0] is not None else datetime.min.replace(tzinfo=timezone.utc)),
+            reverse=True,
+        )
         out = []
         for dt, item in parsed[:2]:
             out.append(
@@ -118,16 +130,27 @@ def _fetch_b():
         return []
 
 
+def _extract_otps(payload):
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict):
+            otps = data.get("otps")
+            if isinstance(otps, list):
+                return otps
+        if isinstance(payload.get("otps"), list):
+            return payload.get("otps")
+    if isinstance(payload, list):
+        return payload
+    return []
+
+
 def _fetch_c():
     try:
-        resp = requests.get(SOURCE_C_URL, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(SOURCE_C_URL, headers=DEFAULT_HEADERS, timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             return []
         payload = resp.json()
-        data = payload.get("data") if isinstance(payload, dict) else None
-        otps = data.get("otps") if isinstance(data, dict) else None
-        if not isinstance(otps, list):
-            return []
+        otps = _extract_otps(payload)
         out = []
         for item in otps[:2]:
             if not isinstance(item, dict):
@@ -193,16 +216,28 @@ def _strip_internal(item):
     }
 
 
+def _json_response(payload):
+    body = json.dumps(payload, ensure_ascii=False, indent=2)
+    return Response(
+        body.encode("utf-8"),
+        status=200,
+        mimetype="application/json; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
 @app.route("/", methods=["GET"])
 def index():
-    body = json.dumps({"status": "ok", "endpoint": "/messages"}, ensure_ascii=False, indent=2)
-    return Response(body.encode("utf-8"), status=200, mimetype="application/json; charset=utf-8")
+    return _json_response({"status": "ok", "endpoint": "/messages"})
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    body = json.dumps({"status": "ok"}, ensure_ascii=False, indent=2)
-    return Response(body.encode("utf-8"), status=200, mimetype="application/json; charset=utf-8")
+    return _json_response({"status": "ok"})
 
 
 @app.route("/messages", methods=["GET"])
@@ -223,8 +258,7 @@ def messages():
         "data": {"otps": otps},
         "last_time": last_time,
     }
-    body = json.dumps(payload, ensure_ascii=False, indent=2)
-    return Response(body.encode("utf-8"), status=200, mimetype="application/json; charset=utf-8")
+    return _json_response(payload)
 
 
 if __name__ == "__main__":
