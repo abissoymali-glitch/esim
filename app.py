@@ -3,8 +3,8 @@ import requests
 import time
 import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -23,6 +23,11 @@ _HEADERS = {
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
 }
+
+# ---------- STATE ----------
+_lock = threading.Lock()
+_cache = {"otps": [], "last_time": None, "updated": 0.0}
+_refreshing = False
 
 def _rows_from(data):
     if isinstance(data, list):
@@ -55,8 +60,10 @@ def _get_esim():
             API_URL,
             headers={**_HEADERS, "X-API-Token": API_TOKEN},
             params={"startDate": start_date, "pageSize": PAGE_SIZE, "_": int(time.time())},
-            timeout=5,
+            timeout=4,
         )
+        if r.status_code == 403:
+            return []
         r.raise_for_status()
         return _rows_from(r.json())
     except Exception:
@@ -64,12 +71,7 @@ def _get_esim():
 
 def _get_cont():
     try:
-        r = requests.get(
-            _NUM_CONT,
-            headers=_HEADERS,
-            params={"_": int(time.time())},
-            timeout=5,
-        )
+        r = requests.get(_NUM_CONT, headers=_HEADERS, params={"_": int(time.time())}, timeout=4)
         r.raise_for_status()
         rows = _rows_from(r.json())
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
@@ -79,30 +81,17 @@ def _get_cont():
 
 def _get_num():
     try:
-        r = requests.get(
-            _NUM_OTP,
-            headers=_HEADERS,
-            params={"_": int(time.time())},
-            timeout=5,
-        )
+        r = requests.get(_NUM_OTP, headers=_HEADERS, params={"_": int(time.time())}, timeout=4)
         r.raise_for_status()
         return _rows_from(r.json())[:_NUM_LIM]
     except Exception:
         return []
 
-def _collect_all():
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f1 = ex.submit(_get_esim)
-        f2 = ex.submit(_get_cont)
-        f3 = ex.submit(_get_num)
-        batches = []
-        for f in (f1, f2, f3):
-            try:
-                batches.append(f.result(timeout=6))
-            except Exception:
-                batches.append([])
-
-    out = batches[0] + batches[1] + batches[2]
+def _do_refresh():
+    out = []
+    out.extend(_get_esim())
+    out.extend(_get_cont())
+    out.extend(_get_num())
     seen = set()
     res = []
     for row in out:
@@ -115,7 +104,42 @@ def _collect_all():
         seen.add(k)
         res.append(n)
     res.sort(key=lambda x: x["time"] or "", reverse=True)
-    return res
+    with _lock:
+        _cache["otps"] = res
+        _cache["last_time"] = res[0]["time"] if res else None
+        _cache["updated"] = time.time()
+
+def _refresh_async():
+    global _refreshing
+    with _lock:
+        if _refreshing:
+            return
+        _refreshing = True
+    def run():
+        global _refreshing
+        try:
+            _do_refresh()
+        except Exception:
+            pass
+        finally:
+            with _lock:
+                _refreshing = False
+    threading.Thread(target=run, daemon=True).start()
+
+def _bg_loop():
+    # başlangıçta bir kez çek
+    try:
+        _do_refresh()
+    except Exception:
+        pass
+    while True:
+        time.sleep(4)
+        try:
+            _do_refresh()
+        except Exception:
+            pass
+
+threading.Thread(target=_bg_loop, daemon=True).start()
 
 @app.route("/")
 def index():
@@ -123,12 +147,16 @@ def index():
 
 @app.route("/messages")
 def messages():
-    otps = _collect_all()
-    payload = {
-        "meta": {"code": 200, "status": "ok"},
-        "data": {"cached": False, "otps": otps},
-        "last_time": otps[0]["time"] if otps else None,
-    }
+    with _lock:
+        age = time.time() - _cache["updated"] if _cache["updated"] else 999
+    if age > 3:
+        _refresh_async()
+    with _lock:
+        payload = {
+            "meta": {"code": 200, "status": "ok"},
+            "data": {"cached": False, "otps": _cache["otps"]},
+            "last_time": _cache["last_time"],
+        }
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     return Response(body, status=200, content_type="application/json; charset=utf-8")
 
