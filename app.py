@@ -2,6 +2,7 @@ from flask import Flask, jsonify, Response
 import requests
 import time
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 from collections import defaultdict
@@ -51,6 +52,8 @@ last_good_esim = []
 
 def normalize(row):
     try:
+        if not isinstance(row, dict):
+            return None
         num = row.get("number") or row.get("phone") or ""
         return {
             "number": str(num),
@@ -76,7 +79,9 @@ def fetch_esim():
             return list(last_good_esim)
         r.raise_for_status()
         data = r.json()
-        rows = data if isinstance(data, list) else data.get("data") or []
+        rows = data if isinstance(data, list) else (data.get("data") if isinstance(data, dict) else [])
+        if not isinstance(rows, list):
+            rows = []
         if rows:
             last_good_esim = rows
         return list(last_good_esim)
@@ -89,6 +94,8 @@ def fetch_container():
         r.raise_for_status()
         data = r.json()
         rows = data if isinstance(data, list) else (data.get("messages") or data.get("otps") or data.get("data") or [])
+        if not isinstance(rows, list):
+            rows = []
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
         out = [normalize(x) for x in rows[:CONTAINER_LIMIT]]
         return [x for x in out if x]
@@ -101,6 +108,8 @@ def fetch_numberpanel():
         r.raise_for_status()
         data = r.json()
         rows = data if isinstance(data, list) else (data.get("otps") or data.get("messages") or data.get("data") or [])
+        if not isinstance(rows, list):
+            rows = []
         out = [normalize(x) for x in rows]
         return [x for x in out if x]
     except Exception:
@@ -119,7 +128,7 @@ def refresh_cache():
             pass
 
     threads = [
-        Thread(target=worker, args=("esim", lambda: [normalize(x) for x in fetch_esim() if normalize(x)])),
+        Thread(target=worker, args=("esim", lambda: [x for x in (normalize(y) for y in fetch_esim()) if x])),
         Thread(target=worker, args=("container", fetch_container)),
         Thread(target=worker, args=("numberpanel", fetch_numberpanel)),
     ]
@@ -154,10 +163,7 @@ def background_loop():
             pass
         time.sleep(5)
 
-try:
-    refresh_cache()
-except Exception:
-    pass
+# Startup'ta sadece arka plan thread'i başlat, bloklama yapma
 Thread(target=background_loop, daemon=True).start()
 
 @app.route("/")
@@ -186,5 +192,4 @@ def health():
     return jsonify({"status": "ok"})
 
 if __name__ == "__main__":
-    import os
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True)
