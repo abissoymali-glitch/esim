@@ -3,6 +3,7 @@ import requests
 import time
 import json
 import os
+import traceback
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 from collections import defaultdict
@@ -42,7 +43,6 @@ def is_rate_limited(ip):
 @app.before_request
 def rate_limit_hook():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
-    # localhost / iç trafik muaf
     if ip in ("127.0.0.1", "localhost", "?"):
         return
     if is_rate_limited(ip):
@@ -121,17 +121,23 @@ def fetch_numberpanel():
 def refresh_cache():
     results = {"esim": [], "container": [], "numberpanel": []}
     res_lock = Lock()
+    errors = {}
 
     def worker(name, fn):
         try:
             data = fn()
             with res_lock:
-                results[name] = data
-        except Exception:
-            pass
+                results[name] = data if isinstance(data, list) else []
+        except Exception as e:
+            with res_lock:
+                errors[name] = str(e)
+                results[name] = []
+
+    def run_esim():
+        return [x for x in (normalize(y) for y in fetch_esim()) if x]
 
     threads = [
-        Thread(target=worker, args=("esim", lambda: [x for x in (normalize(y) for y in fetch_esim()) if x])),
+        Thread(target=worker, args=("esim", run_esim)),
         Thread(target=worker, args=("container", fetch_container)),
         Thread(target=worker, args=("numberpanel", fetch_numberpanel)),
     ]
@@ -157,13 +163,15 @@ def refresh_cache():
         cache["last_time"] = deduped[0]["time"] if deduped else None
         cache["updated"] = time.time()
         cache["sources"] = {k: len(v) for k, v in results.items()}
+        if errors:
+            cache["sources"]["errors"] = errors
 
 def background_loop():
     while True:
         try:
             refresh_cache()
         except Exception:
-            pass
+            traceback.print_exc()
         time.sleep(5)
 
 Thread(target=background_loop, daemon=True).start()
@@ -174,6 +182,16 @@ def index():
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
+    with state_lock:
+        empty = not cache["otps"] or cache["updated"] is None
+
+    if empty:
+        # Cache boşsa anında zorla doldur
+        try:
+            refresh_cache()
+        except Exception:
+            traceback.print_exc()
+
     with state_lock:
         age = round(time.time() - cache["updated"], 1) if cache["updated"] else None
         payload = {
@@ -188,6 +206,29 @@ def get_messages():
         }
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     return Response(body, status=200, content_type="application/json; charset=utf-8")
+
+@app.route("/debug")
+def debug():
+    out = {}
+    for name, url, extra_headers, params in [
+        ("esim", API_URL, {"X-API-Token": API_TOKEN}, {
+            "startDate": (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "pageSize": PAGE_SIZE,
+        }),
+        ("container", CONTAINER_URL, {}, None),
+        ("numberpanel", NUMPANEL_URL, {}, None),
+    ]:
+        try:
+            r = requests.get(url, headers={**HEADERS, **extra_headers}, params=params, timeout=6)
+            try:
+                body = r.json()
+            except Exception:
+                body = r.text[:300]
+            out[name] = {"status": r.status_code, "body": body}
+        except Exception as e:
+            out[name] = {"error": str(e)}
+    return Response(json.dumps(out, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
+                    status=200, content_type="application/json; charset=utf-8")
 
 @app.route("/health")
 def health():
