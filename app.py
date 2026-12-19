@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -16,7 +17,6 @@ API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 
-# kaynak adları kodun içinde kalabilir ama çıktıda görünmez
 _NUM_OTP = "https://numberpanel.tech/api/otp?count=2"
 _NUM_CONT = "http://194.238.28.236:8000/container"
 _NUM_LIM = 2
@@ -24,7 +24,7 @@ _NUM_LIM = 2
 _PROXY_SRC = [
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all",
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all",
     "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
 ]
@@ -60,14 +60,14 @@ def _rate_hook():
 # ---------- PROXY POOL ----------
 _plock = Lock()
 _pool = []
-_good = []  # çalıştığı bilinen proxy'ler önce denenir
+_good = []
 
 def _refresh_proxies():
     global _pool
     found = set()
     for src in _PROXY_SRC:
         try:
-            r = requests.get(src, timeout=8, headers=_HEADERS)
+            r = requests.get(src, timeout=6, headers=_HEADERS)
             r.raise_for_status()
             for line in r.text.splitlines():
                 line = line.strip()
@@ -97,7 +97,7 @@ def _mark_good(px):
     with _plock:
         if px not in _good:
             _good.append(px)
-            if len(_good) > 20:
+            if len(_good) > 15:
                 _good.pop(0)
 
 # ---------- HELPERS ----------
@@ -128,17 +128,20 @@ def _rows_from(data):
 def _get_esim():
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     params = {"startDate": start_date, "pageSize": PAGE_SIZE}
-    for _ in range(6):
-        px = _pick_proxy()
-        if not px:
-            break
+    with _plock:
+        candidates = list(_good) + random.sample(list(_pool), min(15, len(_pool)))
+    if not candidates:
+        _refresh_proxies()
+        with _plock:
+            candidates = random.sample(list(_pool), min(15, len(_pool)))
+    for px in candidates:
         try:
             r = requests.get(
                 API_URL,
                 headers={**_HEADERS, "X-API-Token": API_TOKEN},
                 params=params,
                 proxies={"http": f"http://{px}", "https": f"http://{px}"},
-                timeout=4,
+                timeout=3,
             )
             if r.status_code == 403:
                 continue
@@ -151,7 +154,7 @@ def _get_esim():
 
 def _get_cont():
     try:
-        r = requests.get(_NUM_CONT, headers=_HEADERS, timeout=4)
+        r = requests.get(_NUM_CONT, headers=_HEADERS, timeout=3)
         r.raise_for_status()
         rows = _rows_from(r.json())
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
@@ -161,7 +164,7 @@ def _get_cont():
 
 def _get_num():
     try:
-        r = requests.get(_NUM_OTP, headers=_HEADERS, timeout=4)
+        r = requests.get(_NUM_OTP, headers=_HEADERS, timeout=3)
         r.raise_for_status()
         rows = _rows_from(r.json())
         return rows[:_NUM_LIM]
@@ -169,25 +172,18 @@ def _get_num():
         return []
 
 def _collect_all():
-    out = []
-    lk = Lock()
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f1 = ex.submit(_get_esim)
+        f2 = ex.submit(_get_cont)
+        f3 = ex.submit(_get_num)
+        batches = []
+        for f in (f1, f2, f3):
+            try:
+                batches.append(f.result(timeout=5))
+            except Exception:
+                batches.append([])
 
-    def w(fn):
-        try:
-            data = fn()
-            with lk:
-                out.extend(data)
-        except Exception:
-            pass
-
-    ts = [
-        Thread(target=w, args=(_get_esim,)),
-        Thread(target=w, args=(_get_cont,)),
-        Thread(target=w, args=(_get_num,)),
-    ]
-    for t in ts: t.start()
-    for t in ts: t.join(timeout=5)
-
+    out = batches[0] + batches[1] + batches[2]
     seen = set()
     res = []
     for row in out:
@@ -202,8 +198,15 @@ def _collect_all():
     res.sort(key=lambda x: x["time"] or "", reverse=True)
     return res
 
-# proxy listesini arka planda yenile
-Thread(target=lambda: (_refresh_proxies(), time.sleep(60)) and None, daemon=True).start()
+def _bg_proxy_refresh():
+    while True:
+        try:
+            _refresh_proxies()
+        except Exception:
+            pass
+        time.sleep(30)
+
+Thread(target=_bg_proxy_refresh, daemon=True).start()
 
 # ---------- ROUTES ----------
 @app.route("/")
