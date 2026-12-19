@@ -3,8 +3,8 @@ import requests
 import time
 import json
 import os
-import threading
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -24,19 +24,22 @@ _HEADERS = {
     "Pragma": "no-cache",
 }
 
-_lock = threading.Lock()
-_cache = {"otps": [], "last_time": None, "updated": 0.0}
-_last_esim = []  # esim'den gelen son başarılı mesajlar
-_refreshing = False
-
 def _rows_from(data):
     if isinstance(data, list):
-        rows = data
-    elif isinstance(data, dict):
-        rows = data.get("data") or data.get("messages") or data.get("otps") or []
-    else:
-        rows = []
-    return rows if isinstance(rows, list) else []
+        return data
+    if isinstance(data, dict):
+        # doğrudan alan
+        for k in ("otps", "messages", "data"):
+            v = data.get(k)
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                # iç içe: {"data": {"otps": [...]}}
+                for k2 in ("otps", "messages", "data"):
+                    v2 = v.get(k2)
+                    if isinstance(v2, list):
+                        return v2
+    return []
 
 def _norm(row):
     try:
@@ -54,7 +57,6 @@ def _norm(row):
         return None
 
 def _get_esim():
-    global _last_esim
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         r = requests.get(
@@ -64,25 +66,17 @@ def _get_esim():
             timeout=4,
         )
         if r.status_code == 403:
-            return _last_esim
+            return []
         r.raise_for_status()
-        rows = _rows_from(r.json())
-        if rows:
-            # 24 saat filtresi
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-            rows = [x for x in rows if (x.get("time") or "") >= cutoff]
-            _last_esim = rows
-            return rows
-        return _last_esim
+        return _rows_from(r.json())
     except Exception:
-        return _last_esim
+        return []
 
 def _get_cont():
     try:
         r = requests.get(_NUM_CONT, headers=_HEADERS, params={"_": int(time.time())}, timeout=4)
         r.raise_for_status()
         rows = _rows_from(r.json())
-        # yeniden eskiye sırala, ilk 2
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
         return rows[:_NUM_LIM]
     except Exception:
@@ -96,11 +90,19 @@ def _get_num():
     except Exception:
         return []
 
-def _do_refresh():
-    out = []
-    out.extend(_get_esim())
-    out.extend(_get_cont())
-    out.extend(_get_num())
+def _collect_all():
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f1 = ex.submit(_get_esim)
+        f2 = ex.submit(_get_cont)
+        f3 = ex.submit(_get_num)
+        batches = []
+        for f in (f1, f2, f3):
+            try:
+                batches.append(f.result(timeout=5))
+            except Exception:
+                batches.append([])
+
+    out = batches[0] + batches[1] + batches[2]
     seen = set()
     res = []
     for row in out:
@@ -113,41 +115,7 @@ def _do_refresh():
         seen.add(k)
         res.append(n)
     res.sort(key=lambda x: x["time"] or "", reverse=True)
-    with _lock:
-        _cache["otps"] = res
-        _cache["last_time"] = res[0]["time"] if res else None
-        _cache["updated"] = time.time()
-
-def _refresh_async():
-    global _refreshing
-    with _lock:
-        if _refreshing:
-            return
-        _refreshing = True
-    def run():
-        global _refreshing
-        try:
-            _do_refresh()
-        except Exception:
-            pass
-        finally:
-            with _lock:
-                _refreshing = False
-    threading.Thread(target=run, daemon=True).start()
-
-def _bg_loop():
-    try:
-        _do_refresh()
-    except Exception:
-        pass
-    while True:
-        time.sleep(3)
-        try:
-            _do_refresh()
-        except Exception:
-            pass
-
-threading.Thread(target=_bg_loop, daemon=True).start()
+    return res
 
 @app.route("/")
 def index():
@@ -155,16 +123,12 @@ def index():
 
 @app.route("/messages")
 def messages():
-    with _lock:
-        age = time.time() - _cache["updated"] if _cache["updated"] else 999
-    if age > 2:
-        _refresh_async()
-    with _lock:
-        payload = {
-            "meta": {"code": 200, "status": "ok"},
-            "data": {"cached": False, "otps": _cache["otps"]},
-            "last_time": _cache["last_time"],
-        }
+    otps = _collect_all()
+    payload = {
+        "meta": {"code": 200, "status": "ok"},
+        "data": {"cached": False, "otps": otps},
+        "last_time": otps[0]["time"] if otps else None,
+    }
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     return Response(body, status=200, content_type="application/json; charset=utf-8")
 
@@ -173,4 +137,4 @@ def health():
     return jsonify({"status": "ok"})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True) 
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True)
