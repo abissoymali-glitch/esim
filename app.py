@@ -2,6 +2,7 @@ from flask import Flask, jsonify, request, Response
 import requests
 import time
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 import os
@@ -47,22 +48,40 @@ def rate_limit_hook():
 
 # ---------- STATE ----------
 lock = Lock()
+session = requests.Session()
+
+def clean_message(msg):
+    # İlk satırı al, \n sonrası ekstra token'ı at
+    first = msg.split("\n")[0].strip()
+    # Kod kısmını bul: 3-3 veya 3+3 rakam grubu
+    m = re.search(r"(\d{3}[- ]\d{3}|\d{6})", first)
+    code = m.group(1) if m else ""
+    return first, code
 
 def fetch_recent():
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    response = requests.get(
-        API_URL,
-        headers={"X-API-Token": API_TOKEN},
-        params={"startDate": start_date, "pageSize": PAGE_SIZE},
-        timeout=30,
-    )
-    if response.status_code == 429:
-        time.sleep(int(response.headers.get("Retry-After", 60)))
-        return fetch_recent()
-    if response.status_code == 400:
-        return []
-    response.raise_for_status()
-    return response.json()
+    for _ in range(2):
+        try:
+            response = session.get(
+                API_URL,
+                headers={
+                    "X-API-Token": API_TOKEN,
+                    "Accept-Encoding": "gzip, deflate, br",
+                    "Connection": "keep-alive",
+                },
+                params={"startDate": start_date, "pageSize": PAGE_SIZE},
+                timeout=8,
+            )
+            if response.status_code == 429:
+                time.sleep(int(response.headers.get("Retry-After", 30)))
+                continue
+            if response.status_code == 400:
+                return []
+            response.raise_for_status()
+            return response.json()
+        except requests.RequestException:
+            time.sleep(1)
+    return []
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
@@ -70,10 +89,12 @@ def get_messages():
         rows = fetch_recent()
         otps = []
         for row in rows:
+            raw_msg = row.get("message", "")
+            clean_msg, code = clean_message(raw_msg)
             otps.append({
                 "number": row.get("number", ""),
-                "message": row.get("message", ""),
-                "otp_id": f'{row.get("number", "")}{int(time.time() * 1000)}',
+                "message": clean_msg,
+                "code": code,
                 "cli": row.get("cli", ""),
                 "time": row.get("time", ""),
             })
