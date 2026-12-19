@@ -22,7 +22,6 @@ def is_rate_limited(ip):
     now = time.time()
     with rate_lock:
         bucket = rate_buckets[ip]
-        # eski kayıtları temizle
         bucket[:] = [t for t in bucket if now - t < RATE_LIMIT_WINDOW]
         if len(bucket) >= RATE_LIMIT_MAX:
             return True
@@ -46,13 +45,13 @@ def rate_limit_hook():
 
 # ---------- STATE ----------
 lock = Lock()
-last_time = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 seen = set()
 
 def key(row):
     return (row["time"], row["range"], row["number"], row["cli"])
 
-def fetch_since(start_date):
+def fetch_recent():
+    start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     response = requests.get(
         API_URL,
         headers={"X-API-Token": API_TOKEN},
@@ -61,7 +60,7 @@ def fetch_since(start_date):
     )
     if response.status_code == 429:
         time.sleep(int(response.headers.get("Retry-After", 60)))
-        return fetch_since(start_date)
+        return fetch_recent()
     if response.status_code == 400:
         return []
     response.raise_for_status()
@@ -69,23 +68,23 @@ def fetch_since(start_date):
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
-    global last_time, seen
+    global seen
 
     with lock:
-        rows = fetch_since(last_time)
+        rows = fetch_recent()
         new_rows = []
         for row in reversed(rows):
-            if key(row) not in seen:
+            k = key(row)
+            if k not in seen:
                 new_rows.append({
                     "time": row["time"],
                     "number": row["number"],
                     "cli": row["cli"],
                     "range": row["range"],
                 })
-        if rows:
-            last_time = rows[0]["time"]
-            seen = {key(row) for row in rows if row["time"] == last_time}
+                seen.add(k)
 
+        last_time = rows[0]["time"] if rows else None
         return jsonify({"messages": new_rows, "last_time": last_time})
 
 @app.route("/health", methods=["GET"])
@@ -94,4 +93,4 @@ def health():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port) 
+    app.run(host="0.0.0.0", port=port)
