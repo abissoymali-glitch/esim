@@ -12,8 +12,9 @@ API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 200
 
-RATE_LIMIT_MAX = 30
-RATE_LIMIT_WINDOW = 60
+# ---------- DDoS / RATE LIMIT ----------
+RATE_LIMIT_MAX = 30          # IP başına maksimum istek
+RATE_LIMIT_WINDOW = 60       # saniye cinsinden pencere
 rate_buckets = defaultdict(list)
 rate_lock = Lock()
 
@@ -42,6 +43,7 @@ def rate_limit_hook():
     if len(rate_buckets) > 10000:
         cleanup_rate_buckets()
 
+# ---------- STATE ----------
 lock = Lock()
 
 def fetch_recent():
@@ -67,21 +69,15 @@ def get_messages():
         messages = []
         for row in reversed(rows):
             messages.append({
-                "time": row.get("time"),
-                "number": row.get("number"),
-                "cli": row.get("cli"),
-                "range": row.get("range"),
-                "message": row.get("message") or row.get("text") or row.get("body") or row.get("sms"),
-                "code": row.get("code") or row.get("otp"),
-                "id": row.get("id") or row.get("_id"),
+                "time": row["time"],
+                "number": row["number"],
+                "cli": row["cli"],
+                "range": row["range"],
+                "message": row.get("message", ""),
             })
+
         last_time = rows[0]["time"] if rows else None
         return jsonify({"messages": messages, "last_time": last_time})
-
-@app.route("/debug", methods=["GET"])
-def debug():
-    rows = fetch_recent()
-    return jsonify({"count": len(rows), "raw": rows[:5]})
 
 @app.route("/health", methods=["GET"])
 def health():
