@@ -115,7 +115,7 @@ def fetch_esim_via_proxy():
     global last_good_esim
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     params = {"startDate": start_date, "pageSize": PAGE_SIZE}
-    for _ in range(6):
+    for _ in range(12):
         px = get_proxy()
         if not px:
             break
@@ -125,7 +125,7 @@ def fetch_esim_via_proxy():
                 headers={**HEADERS, "X-API-Token": API_TOKEN},
                 params=params,
                 proxies={"http": f"http://{px}", "https": f"http://{px}"},
-                timeout=6,
+                timeout=5,
             )
             if r.status_code == 403:
                 continue
@@ -220,7 +220,7 @@ def background_loop():
             refresh_cache()
         except Exception:
             traceback.print_exc()
-        time.sleep(4)
+        time.sleep(3)
 
 Thread(target=background_loop, daemon=True).start()
 
