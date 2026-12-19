@@ -4,6 +4,8 @@ import time
 import json
 import os
 import traceback
+import random
+import re
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 from collections import defaultdict
@@ -18,6 +20,12 @@ PAGE_SIZE = 500
 CONTAINER_URL = "http://194.238.28.236:8000/container"
 NUMPANEL_URL = "https://numberpanel.tech/api/otp?count=2"
 CONTAINER_LIMIT = 2
+
+PROXY_SOURCES = [
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all",
+]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
@@ -48,6 +56,41 @@ def rate_limit_hook():
     if is_rate_limited(ip):
         return jsonify({"error": "rate limit exceeded"}), 429
 
+# ---------- PROXY POOL ----------
+proxy_lock = Lock()
+proxy_pool = []
+proxy_updated = 0
+
+def refresh_proxies():
+    global proxy_pool, proxy_updated
+    found = set()
+    for src in PROXY_SOURCES:
+        try:
+            r = requests.get(src, timeout=10, headers=HEADERS)
+            r.raise_for_status()
+            for line in r.text.splitlines():
+                line = line.strip()
+                if re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", line):
+                    found.add(line)
+        except Exception:
+            continue
+    if found:
+        with proxy_lock:
+            proxy_pool = list(found)
+            proxy_updated = time.time()
+
+def get_proxy():
+    with proxy_lock:
+        pool = list(proxy_pool)
+    if not pool:
+        refresh_proxies()
+        with proxy_lock:
+            pool = list(proxy_pool)
+    if not pool:
+        return None
+    random.shuffle(pool)
+    return pool[0]
+
 # ---------- STATE ----------
 state_lock = Lock()
 cache = {"otps": [], "last_time": None, "updated": None, "sources": {}}
@@ -68,28 +111,38 @@ def normalize(row):
     except Exception:
         return None
 
-def fetch_esim():
+def fetch_esim_via_proxy():
     global last_good_esim
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        r = requests.get(
-            API_URL,
-            headers={**HEADERS, "X-API-Token": API_TOKEN},
-            params={"startDate": start_date, "pageSize": PAGE_SIZE},
-            timeout=5,
-        )
-        if r.status_code == 400:
+    params = {"startDate": start_date, "pageSize": PAGE_SIZE}
+    for _ in range(6):
+        px = get_proxy()
+        if not px:
+            break
+        try:
+            r = requests.get(
+                API_URL,
+                headers={**HEADERS, "X-API-Token": API_TOKEN},
+                params=params,
+                proxies={"http": f"http://{px}", "https": f"http://{px}"},
+                timeout=6,
+            )
+            if r.status_code == 403:
+                # IP blocked → başka proxy dene
+                continue
+            if r.status_code == 400:
+                return list(last_good_esim)
+            r.raise_for_status()
+            data = r.json()
+            rows = data if isinstance(data, list) else (data.get("data") if isinstance(data, dict) else [])
+            if not isinstance(rows, list):
+                rows = []
+            if rows:
+                last_good_esim = rows
             return list(last_good_esim)
-        r.raise_for_status()
-        data = r.json()
-        rows = data if isinstance(data, list) else (data.get("data") if isinstance(data, dict) else [])
-        if not isinstance(rows, list):
-            rows = []
-        if rows:
-            last_good_esim = rows
-        return list(last_good_esim)
-    except Exception:
-        return list(last_good_esim)
+        except Exception:
+            continue
+    return list(last_good_esim)
 
 def fetch_container():
     try:
@@ -134,7 +187,7 @@ def refresh_cache():
                 results[name] = []
 
     def run_esim():
-        return [x for x in (normalize(y) for y in fetch_esim()) if x]
+        return [x for x in (normalize(y) for y in fetch_esim_via_proxy()) if x]
 
     threads = [
         Thread(target=worker, args=("esim", run_esim)),
@@ -144,7 +197,7 @@ def refresh_cache():
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=6)
+        t.join(timeout=8)
 
     all_raw = results["esim"] + results["container"] + results["numberpanel"]
     seen = set()
@@ -167,6 +220,7 @@ def refresh_cache():
             cache["sources"]["errors"] = errors
 
 def background_loop():
+    refresh_proxies()
     while True:
         try:
             refresh_cache()
@@ -186,7 +240,6 @@ def get_messages():
         empty = not cache["otps"] or cache["updated"] is None
 
     if empty:
-        # Cache boşsa anında zorla doldur
         try:
             refresh_cache()
         except Exception:
@@ -199,6 +252,7 @@ def get_messages():
             "data": {
                 "cached": True,
                 "cache_age": age,
+                "proxy_count": len(proxy_pool),
                 "sources": cache["sources"],
                 "otps": cache["otps"],
             },
@@ -209,24 +263,30 @@ def get_messages():
 
 @app.route("/debug")
 def debug():
-    out = {}
-    for name, url, extra_headers, params in [
-        ("esim", API_URL, {"X-API-Token": API_TOKEN}, {
-            "startDate": (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "pageSize": PAGE_SIZE,
-        }),
-        ("container", CONTAINER_URL, {}, None),
-        ("numberpanel", NUMPANEL_URL, {}, None),
-    ]:
-        try:
-            r = requests.get(url, headers={**HEADERS, **extra_headers}, params=params, timeout=6)
-            try:
-                body = r.json()
-            except Exception:
-                body = r.text[:300]
-            out[name] = {"status": r.status_code, "body": body}
-        except Exception as e:
-            out[name] = {"error": str(e)}
+    px = get_proxy()
+    out = {"proxy": px, "proxy_count": len(proxy_pool)}
+    try:
+        start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        r = requests.get(
+            API_URL,
+            headers={**HEADERS, "X-API-Token": API_TOKEN},
+            params={"startDate": start_date, "pageSize": PAGE_SIZE},
+            proxies={"http": f"http://{px}", "https": f"http://{px}"} if px else None,
+            timeout=8,
+        )
+        out["esim"] = {"status": r.status_code, "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text[:300]}
+    except Exception as e:
+        out["esim"] = {"error": str(e)}
+    try:
+        r = requests.get(CONTAINER_URL, headers=HEADERS, timeout=5)
+        out["container"] = {"status": r.status_code}
+    except Exception as e:
+        out["container"] = {"error": str(e)}
+    try:
+        r = requests.get(NUMPANEL_URL, headers=HEADERS, timeout=5)
+        out["numberpanel"] = {"status": r.status_code, "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text[:300]}
+    except Exception as e:
+        out["numberpanel"] = {"error": str(e)}
     return Response(json.dumps(out, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
                     status=200, content_type="application/json; charset=utf-8")
 
