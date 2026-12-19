@@ -24,7 +24,7 @@ HEADERS = {
 }
 
 # ---------- DDoS / RATE LIMIT ----------
-RATE_LIMIT_MAX = 30
+RATE_LIMIT_MAX = 60
 RATE_LIMIT_WINDOW = 60
 rate_buckets = defaultdict(list)
 rate_lock = Lock()
@@ -41,7 +41,10 @@ def is_rate_limited(ip):
 
 @app.before_request
 def rate_limit_hook():
-    ip = request.headers.get("X-Forwarded-For", "?").split(",")[0].strip()
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+    # localhost / iç trafik muaf
+    if ip in ("127.0.0.1", "localhost", "?"):
+        return
     if is_rate_limited(ip):
         return jsonify({"error": "rate limit exceeded"}), 429
 
