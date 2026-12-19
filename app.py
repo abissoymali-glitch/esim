@@ -85,7 +85,10 @@ def get_messages():
             "data": {"cached": False, "otps": otps},
             "last_time": last_time,
         }
-        return Response(json.dumps(payload, ensure_ascii=False), mimetype="application/json")
+        return Response(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            mimetype="application/json",
+        )
 
 @app.route("/health", methods=["GET"])
 def health():
@@ -93,4 +96,4 @@ def health():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port) 
