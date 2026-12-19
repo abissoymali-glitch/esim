@@ -22,7 +22,7 @@ def fetch_recent():
     global last_good_rows
     start_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             response = session.get(
                 API_URL,
@@ -32,12 +32,11 @@ def fetch_recent():
                     "User-Agent": "Mozilla/5.0",
                 },
                 params={"startDate": start_date, "pageSize": PAGE_SIZE},
-                timeout=10,
+                timeout=8,
             )
 
             if response.status_code == 429:
-                retry_after = int(response.headers.get("Retry-After", 5))
-                time.sleep(min(retry_after, 10))
+                time.sleep(3)
                 continue
 
             if response.status_code == 400:
