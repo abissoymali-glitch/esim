@@ -1,20 +1,22 @@
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, Response
 import requests
 import time
+import json
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 import os
 from collections import defaultdict
 
 app = Flask(__name__)
+app.config["JSON_AS_ASCII"] = False
 
 API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 200
 
 # ---------- DDoS / RATE LIMIT ----------
-RATE_LIMIT_MAX = 30          # IP başına maksimum istek
-RATE_LIMIT_WINDOW = 60       # saniye cinsinden pencere
+RATE_LIMIT_MAX = 30
+RATE_LIMIT_WINDOW = 60
 rate_buckets = defaultdict(list)
 rate_lock = Lock()
 
@@ -66,18 +68,24 @@ def fetch_recent():
 def get_messages():
     with lock:
         rows = fetch_recent()
-        messages = []
-        for row in reversed(rows):
-            messages.append({
-                "time": row["time"],
-                "number": row["number"],
-                "cli": row["cli"],
-                "range": row["range"],
+        otps = []
+        for row in rows:
+            otps.append({
+                "number": row.get("number", ""),
                 "message": row.get("message", ""),
+                "otp_id": f'{row.get("number", "")}{int(time.time() * 1000)}',
+                "cli": row.get("cli", ""),
+                "range": row.get("range", ""),
+                "time": row.get("time", ""),
             })
 
         last_time = rows[0]["time"] if rows else None
-        return jsonify({"messages": messages, "last_time": last_time})
+        payload = {
+            "meta": {"code": 200, "status": "ok"},
+            "data": {"cached": False, "otps": otps},
+            "last_time": last_time,
+        }
+        return Response(json.dumps(payload, ensure_ascii=False), mimetype="application/json")
 
 @app.route("/health", methods=["GET"])
 def health():
