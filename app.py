@@ -1,13 +1,9 @@
-from flask import Flask, jsonify, Response, request
+from flask import Flask, jsonify, Response
 import requests
 import time
 import json
 import os
-import random
-import re
 from datetime import datetime, timedelta, timezone
-from threading import Lock, Thread
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
@@ -21,86 +17,22 @@ _NUM_OTP = "https://numberpanel.tech/api/otp?count=2"
 _NUM_CONT = "http://194.238.28.236:8000/container"
 _NUM_LIM = 2
 
-_PROXY_SRC = [
-    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all",
-    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
-    "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
-]
-
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
 }
 
-# ---------- DDoS / RATE LIMIT ----------
-_RATE_MAX, _RATE_WIN = 60, 60
-_rb = defaultdict(list)
-_rlock = Lock()
+def _rows_from(data):
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        rows = data.get("data") or data.get("messages") or data.get("otps") or []
+    else:
+        rows = []
+    return rows if isinstance(rows, list) else []
 
-def _limited(ip):
-    now = time.time()
-    with _rlock:
-        b = _rb[ip]
-        b[:] = [t for t in b if now - t < _RATE_WIN]
-        if len(b) >= _RATE_MAX:
-            return True
-        b.append(now)
-        return False
-
-@app.before_request
-def _rate_hook():
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
-    if ip in ("127.0.0.1", "localhost", "?"):
-        return
-    if _limited(ip):
-        return jsonify({"error": "rate limit exceeded"}), 429
-
-# ---------- PROXY POOL ----------
-_plock = Lock()
-_pool = []
-_good = []
-
-def _refresh_proxies():
-    global _pool
-    found = set()
-    for src in _PROXY_SRC:
-        try:
-            r = requests.get(src, timeout=6, headers=_HEADERS)
-            r.raise_for_status()
-            for line in r.text.splitlines():
-                line = line.strip()
-                if re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", line):
-                    found.add(line)
-        except Exception:
-            continue
-    if found:
-        with _plock:
-            _pool = list(found)
-
-def _pick_proxy():
-    with _plock:
-        if _good:
-            return random.choice(_good)
-        pool = list(_pool)
-    if not pool:
-        _refresh_proxies()
-        with _plock:
-            pool = list(_pool)
-    if not pool:
-        return None
-    random.shuffle(pool)
-    return pool[0]
-
-def _mark_good(px):
-    with _plock:
-        if px not in _good:
-            _good.append(px)
-            if len(_good) > 15:
-                _good.pop(0)
-
-# ---------- HELPERS ----------
 def _norm(row):
     try:
         if not isinstance(row, dict):
@@ -116,45 +48,28 @@ def _norm(row):
     except Exception:
         return None
 
-def _rows_from(data):
-    if isinstance(data, list):
-        rows = data
-    elif isinstance(data, dict):
-        rows = data.get("data") or data.get("messages") or data.get("otps") or []
-    else:
-        rows = []
-    return rows if isinstance(rows, list) else []
-
 def _get_esim():
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    params = {"startDate": start_date, "pageSize": PAGE_SIZE}
-    with _plock:
-        candidates = list(_good) + random.sample(list(_pool), min(15, len(_pool)))
-    if not candidates:
-        _refresh_proxies()
-        with _plock:
-            candidates = random.sample(list(_pool), min(15, len(_pool)))
-    for px in candidates:
-        try:
-            r = requests.get(
-                API_URL,
-                headers={**_HEADERS, "X-API-Token": API_TOKEN},
-                params=params,
-                proxies={"http": f"http://{px}", "https": f"http://{px}"},
-                timeout=3,
-            )
-            if r.status_code == 403:
-                continue
-            r.raise_for_status()
-            _mark_good(px)
-            return _rows_from(r.json())
-        except Exception:
-            continue
-    return []
+    try:
+        r = requests.get(
+            API_URL,
+            headers={**_HEADERS, "X-API-Token": API_TOKEN},
+            params={"startDate": start_date, "pageSize": PAGE_SIZE, "_": int(time.time())},
+            timeout=5,
+        )
+        r.raise_for_status()
+        return _rows_from(r.json())
+    except Exception:
+        return []
 
 def _get_cont():
     try:
-        r = requests.get(_NUM_CONT, headers=_HEADERS, timeout=3)
+        r = requests.get(
+            _NUM_CONT,
+            headers=_HEADERS,
+            params={"_": int(time.time())},
+            timeout=5,
+        )
         r.raise_for_status()
         rows = _rows_from(r.json())
         rows = sorted(rows, key=lambda x: x.get("time") or x.get("created_at") or x.get("date") or "", reverse=True)
@@ -164,10 +79,14 @@ def _get_cont():
 
 def _get_num():
     try:
-        r = requests.get(_NUM_OTP, headers=_HEADERS, timeout=3)
+        r = requests.get(
+            _NUM_OTP,
+            headers=_HEADERS,
+            params={"_": int(time.time())},
+            timeout=5,
+        )
         r.raise_for_status()
-        rows = _rows_from(r.json())
-        return rows[:_NUM_LIM]
+        return _rows_from(r.json())[:_NUM_LIM]
     except Exception:
         return []
 
@@ -179,7 +98,7 @@ def _collect_all():
         batches = []
         for f in (f1, f2, f3):
             try:
-                batches.append(f.result(timeout=5))
+                batches.append(f.result(timeout=6))
             except Exception:
                 batches.append([])
 
@@ -198,17 +117,6 @@ def _collect_all():
     res.sort(key=lambda x: x["time"] or "", reverse=True)
     return res
 
-def _bg_proxy_refresh():
-    while True:
-        try:
-            _refresh_proxies()
-        except Exception:
-            pass
-        time.sleep(30)
-
-Thread(target=_bg_proxy_refresh, daemon=True).start()
-
-# ---------- ROUTES ----------
 @app.route("/")
 def index():
     return jsonify({"status": "ok", "endpoint": "/messages"})
