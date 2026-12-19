@@ -1,5 +1,4 @@
 import json
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -7,10 +6,8 @@ from flask import Flask, Response
 
 app = Flask(__name__)
 
-SOURCE_A_URL = "https://esim-sms.com/api/messages/cdr"
-SOURCE_A_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
-SOURCE_B_URL = "http://194.238.28.236:8000/container"
-SOURCE_C_URL = "https://numberpanel.tech/api/otp?count=2"
+SOURCE_URL = "https://esim-sms.com/api/messages/cdr"
+SOURCE_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 
 REQUEST_TIMEOUT = 4
 
@@ -19,171 +16,6 @@ def _iso_now_minus_24h():
     now = datetime.now(timezone.utc)
     start = now - timedelta(hours=24)
     return start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-
-def _parse_time(value):
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)):
-        try:
-            return datetime.fromtimestamp(value, tz=timezone.utc)
-        except Exception:
-            return None
-    if isinstance(value, str):
-        text = value.strip()
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(text)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc)
-        except Exception:
-            return None
-    return None
-
-
-def _to_iso(dt):
-    if dt is None:
-        return None
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-
-def _make_record(number, message, time_value):
-    dt = _parse_time(time_value)
-    if dt is None:
-        dt = datetime.now(timezone.utc)
-    return {
-        "number": "" if number is None else str(number),
-        "message": "" if message is None else str(message),
-        "time": _to_iso(dt),
-        "_dt": dt,
-    }
-
-
-def _fetch_a():
-    try:
-        headers = {
-            "X-API-Token": SOURCE_A_TOKEN,
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept": "application/json",
-        }
-        params = {"startDate": _iso_now_minus_24h(), "pageSize": 500}
-        resp = requests.get(SOURCE_A_URL, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        items = payload.get("data") or []
-        out = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            out.append(_make_record(item.get("number"), item.get("message"), item.get("time")))
-        return out
-    except Exception:
-        return []
-
-
-def _fetch_b():
-    try:
-        resp = requests.get(
-            SOURCE_B_URL,
-            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
-            timeout=REQUEST_TIMEOUT,
-        )
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        if not isinstance(payload, list):
-            return []
-        parsed = []
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            dt = _parse_time(item.get("time")) or datetime.now(timezone.utc)
-            parsed.append((dt, item))
-        parsed.sort(key=lambda x: x[0], reverse=True)
-        out = []
-        for dt, item in parsed[:2]:
-            out.append(_make_record(item.get("number"), item.get("sms"), item.get("time")))
-        return out
-    except Exception:
-        return []
-
-
-def _extract_otps(payload):
-    if isinstance(payload, dict):
-        data = payload.get("data")
-        if isinstance(data, dict):
-            otps = data.get("otps")
-            if isinstance(otps, list):
-                return otps
-        if isinstance(payload.get("otps"), list):
-            return payload.get("otps")
-        if isinstance(data, list):
-            return data
-    if isinstance(payload, list):
-        return payload
-    return []
-
-
-def _fetch_c():
-    try:
-        resp = requests.get(
-            SOURCE_C_URL,
-            headers={
-                "Accept": "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Referer": "https://numberpanel.tech/",
-                "Origin": "https://numberpanel.tech",
-            },
-            timeout=REQUEST_TIMEOUT,
-        )
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        otps = _extract_otps(payload)
-        out = []
-        for item in otps[:2]:
-            if not isinstance(item, dict):
-                continue
-            out.append(_make_record(item.get("number"), item.get("message"), item.get("time")))
-        return out
-    except Exception:
-        return []
-
-
-def _collect_all():
-    results = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(fn) for fn in (_fetch_a, _fetch_b, _fetch_c)]
-        for fut in futures:
-            try:
-                results.extend(fut.result(timeout=4))
-            except Exception:
-                continue
-    return results
-
-
-def _dedupe_and_sort(items):
-    seen = set()
-    unique = []
-    for item in items:
-        key = (item.get("number", ""), item.get("message", ""))
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(item)
-
-    unique.sort(key=lambda x: x.get("_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
-    return unique
-
-
-def _strip_internal(item):
-    return {
-        "number": item.get("number", ""),
-        "message": item.get("message", ""),
-    }
 
 
 def _json_response(payload):
@@ -212,14 +44,38 @@ def health():
 
 @app.route("/messages", methods=["GET"])
 def messages():
+    otps = []
+    last_time = None
+
     try:
-        collected = _collect_all()
-        merged = _dedupe_and_sort(collected)
-        otps = [_strip_internal(item) for item in merged]
+        params = {"startDate": _iso_now_minus_24h(), "pageSize": 500}
+        headers = {
+            "X-API-Token": SOURCE_TOKEN,
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        }
+        resp = requests.get(SOURCE_URL, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
+
+        if resp.status_code == 200:
+            payload = resp.json()
+            items = payload.get("data") or []
+
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                otps.append({
+                    "number": "" if item.get("number") is None else str(item.get("number")),
+                    "message": "" if item.get("message") is None else str(item.get("message")),
+                    "otp_id": "",
+                    "cli": "" if item.get("cli") is None else str(item.get("cli")),
+                    "time": "" if item.get("time") is None else str(item.get("time")),
+                })
+
+            otps.sort(key=lambda x: x.get("time", ""), reverse=True)
+            last_time = otps[0]["time"] if otps else None
     except Exception:
         otps = []
-
-    last_time = merged[0]["time"] if merged else None if not merged else merged[0].get("time")
+        last_time = None
 
     payload = {
         "meta": {"code": 200, "status": "ok"},
@@ -230,4 +86,4 @@ def messages():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000)
+    app.run(host="0.0.0.0", port=8000) 
