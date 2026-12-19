@@ -5,8 +5,8 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from threading import Lock
-from concurrent.futures import ThreadPoolExecutor
+from threading import Lock, Event
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -15,19 +15,14 @@ API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 
-PROXY_SOURCES = [
-    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=yes&anonymity=all",
-    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
-]
+PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=5000&country=all&ssl=yes&anonymity=all"
 
 lock = Lock()
 session = requests.Session()
 last_good_rows = []
 
 
-def _extract_proxy(text):
+def _extract_proxies(text):
     if not text:
         return []
     matches = re.findall(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", text)
@@ -38,28 +33,26 @@ def _extract_proxy(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 120:
+        if len(out) >= 80:
             break
     return out
 
 
-def fetch_proxy_list():
-    proxies = []
-    for url in PROXY_SOURCES:
-        try:
-            r = session.get(url, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
-            if r.status_code == 200:
-                proxies.extend(_extract_proxy(r.text))
-        except Exception:
-            continue
-    seen = set()
-    unique = []
-    for p in proxies:
-        if p in seen:
-            continue
-        seen.add(p)
-        unique.append(p)
-    return unique
+def fetch_live_proxies():
+    try:
+        r = session.get(
+            PROXY_API,
+            timeout=3,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "text/plain, */*",
+            },
+        )
+        if r.status_code == 200:
+            return _extract_proxies(r.text)
+    except Exception:
+        pass
+    return []
 
 
 def _build_params():
@@ -91,14 +84,6 @@ def _parse_response(response):
     return None
 
 
-def _try_direct(params):
-    try:
-        r = session.get(API_URL, params=params, headers=_headers(), timeout=8)
-        return _parse_response(r)
-    except Exception:
-        return None
-
-
 def _try_proxy(proxy, params):
     try:
         r = requests.get(
@@ -106,7 +91,7 @@ def _try_proxy(proxy, params):
             params=params,
             headers=_headers(),
             proxies={"http": proxy, "https": proxy},
-            timeout=6,
+            timeout=3,
         )
         return _parse_response(r)
     except Exception:
@@ -117,29 +102,38 @@ def fetch_recent():
     global last_good_rows
     params = _build_params()
 
-    direct = _try_direct(params)
-    if direct is not None:
-        if direct:
-            last_good_rows = direct
-        return direct
+    proxies = fetch_live_proxies()
+    if not proxies:
+        return last_good_rows
 
-    proxy_list = fetch_proxy_list()
-    if proxy_list:
-        found = None
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            futures = [pool.submit(_try_proxy, p, params) for p in proxy_list[:60]]
-            for fut in futures:
-                try:
-                    res = fut.result(timeout=7)
-                except Exception:
-                    continue
-                if res:
-                    found = res
-                    break
-        if found:
-            last_good_rows = found
-            return found
+    stop_event = Event()
+    result_holder = {"rows": None}
 
+    def worker(proxy):
+        if stop_event.is_set():
+            return None
+        res = _try_proxy(proxy, params)
+        if res:
+            if not stop_event.is_set():
+                result_holder["rows"] = res
+                stop_event.set()
+            return res
+        return None
+
+    with ThreadPoolExecutor(max_workers=25) as pool:
+        futures = [pool.submit(worker, p) for p in proxies]
+        for fut in as_completed(futures, timeout=4.5):
+            try:
+                fut.result(timeout=0)
+            except Exception:
+                continue
+            if stop_event.is_set():
+                break
+
+    rows = result_holder["rows"]
+    if rows:
+        last_good_rows = rows
+        return rows
     return last_good_rows
 
 
