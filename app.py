@@ -45,10 +45,6 @@ def rate_limit_hook():
 
 # ---------- STATE ----------
 lock = Lock()
-seen = set()
-
-def key(row):
-    return (row["time"], row["range"], row["number"], row["cli"])
 
 def fetch_recent():
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -68,24 +64,19 @@ def fetch_recent():
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
-    global seen
-
     with lock:
         rows = fetch_recent()
-        new_rows = []
+        messages = []
         for row in reversed(rows):
-            k = key(row)
-            if k not in seen:
-                new_rows.append({
-                    "time": row["time"],
-                    "number": row["number"],
-                    "cli": row["cli"],
-                    "range": row["range"],
-                })
-                seen.add(k)
+            messages.append({
+                "time": row["time"],
+                "number": row["number"],
+                "cli": row["cli"],
+                "range": row["range"],
+            })
 
         last_time = rows[0]["time"] if rows else None
-        return jsonify({"messages": new_rows, "last_time": last_time})
+        return jsonify({"messages": messages, "last_time": last_time})
 
 @app.route("/health", methods=["GET"])
 def health():
