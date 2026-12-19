@@ -4,7 +4,7 @@ import time
 import json
 from datetime import datetime, timedelta, timezone
 from threading import Lock
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 import os
 from collections import defaultdict
 
@@ -18,6 +18,11 @@ PAGE_SIZE = 500
 CONTAINER_URL = "http://194.238.28.236:8000/container"
 NUMPANEL_URL = "https://numberpanel.tech/api/otp?count=2"
 CONTAINER_LIMIT = 2
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+}
 
 # ---------- DDoS / RATE LIMIT ----------
 RATE_LIMIT_MAX = 30
@@ -52,7 +57,7 @@ def rate_limit_hook():
 
 # ---------- STATE ----------
 lock = Lock()
-last_good_rows = []
+last_good_esim = []
 
 def normalize(row):
     num = row.get("number") or row.get("phone") or ""
@@ -65,35 +70,35 @@ def normalize(row):
     }
 
 def fetch_esim():
-    global last_good_rows
+    global last_good_esim
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     for _ in range(2):
         try:
             r = requests.get(
                 API_URL,
-                headers={"X-API-Token": API_TOKEN},
+                headers={**HEADERS, "X-API-Token": API_TOKEN},
                 params={"startDate": start_date, "pageSize": PAGE_SIZE},
-                timeout=6,
+                timeout=10,
             )
             if r.status_code == 429:
                 time.sleep(2)
                 continue
             if r.status_code == 400:
-                return last_good_rows
+                return last_good_esim
             r.raise_for_status()
             data = r.json()
             rows = data if isinstance(data, list) else data.get("data") or []
             if rows:
-                last_good_rows = rows
+                last_good_esim = rows
                 return rows
-            return last_good_rows
+            return last_good_esim
         except requests.RequestException:
             time.sleep(0.5)
-    return last_good_rows
+    return last_good_esim
 
 def fetch_container():
     try:
-        r = requests.get(CONTAINER_URL, timeout=6)
+        r = requests.get(CONTAINER_URL, headers=HEADERS, timeout=10)
         r.raise_for_status()
         data = r.json()
         rows = data if isinstance(data, list) else (data.get("messages") or data.get("otps") or data.get("data") or [])
@@ -104,7 +109,7 @@ def fetch_container():
 
 def fetch_numberpanel():
     try:
-        r = requests.get(NUMPANEL_URL, timeout=6)
+        r = requests.get(NUMPANEL_URL, headers=HEADERS, timeout=10)
         r.raise_for_status()
         data = r.json()
         rows = data if isinstance(data, list) else (data.get("otps") or data.get("messages") or data.get("data") or [])
@@ -129,21 +134,22 @@ def index():
 @app.route("/messages", methods=["GET"])
 def get_messages():
     with lock:
-        results = []
         with ThreadPoolExecutor(max_workers=3) as ex:
-            futs = [
-                ex.submit(fetch_container),
-                ex.submit(fetch_numberpanel),
-                ex.submit(lambda: [normalize(x) for x in fetch_esim()]),
-            ]
-            for f in as_completed(futs, timeout=9):
+            f_esim = ex.submit(lambda: [normalize(x) for x in fetch_esim()])
+            f_cont = ex.submit(fetch_container)
+            f_np = ex.submit(fetch_numberpanel)
+            wait([f_esim, f_cont, f_np], timeout=12)
+
+            results = []
+            for f in (f_esim, f_cont, f_np):
                 try:
-                    results.extend(f.result())
+                    results.extend(f.result(timeout=0.1))
                 except Exception:
                     pass
 
         all_otps = dedupe(results)
-        last_time = max((o["time"] for o in all_otps if o["time"]), default=None)
+        all_otps.sort(key=lambda x: x.get("time") or "", reverse=True)
+        last_time = all_otps[0]["time"] if all_otps else None
 
         payload = {
             "meta": {"code": 200, "status": "ok"},
