@@ -122,24 +122,6 @@ def fetch_esim():
     return []
 
 
-def fetch_container():
-    try:
-        r = session.get(
-            CONTAINER_URL,
-            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
-            timeout=2.0,
-        )
-        if r.status_code != 200:
-            return []
-        data = r.json()
-        if not isinstance(data, list):
-            return []
-        data.sort(key=lambda x: str(x.get("time") or ""), reverse=True)
-        return data[:2]
-    except Exception:
-        return []
-
-
 def _parse_time(val):
     if not val:
         return None
@@ -159,6 +141,30 @@ def _to_iso(dt):
     if dt is None:
         return ""
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def fetch_container():
+    try:
+        r = session.get(
+            CONTAINER_URL,
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+            timeout=3.0,
+        )
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        if not isinstance(data, list):
+            return []
+        data.sort(
+            key=lambda x: (
+                int(x.get("id") or 0),
+                _parse_time(x.get("time")) or datetime.min.replace(tzinfo=timezone.utc),
+            ),
+            reverse=True,
+        )
+        return data[:2]
+    except Exception:
+        return []
 
 
 def _normalize_esim(row):
