@@ -137,23 +137,47 @@ def fetch_container():
         data = r.json()
         if not isinstance(data, list):
             return []
-        data.sort(key=lambda x: x.get("time", ""), reverse=True)
+        data.sort(key=lambda x: str(x.get("time") or ""), reverse=True)
         return data[:2]
     except Exception:
         return []
 
 
+def _parse_time(val):
+    if not val:
+        return None
+    s = str(val).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _to_iso(dt):
+    if dt is None:
+        return ""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
 def _normalize_esim(row):
+    dt = _parse_time(row.get("time"))
     return {
         "number": str(row.get("number") or ""),
         "message": str(row.get("message") or ""),
         "otp_id": str(row.get("otp_id") or ""),
         "cli": str(row.get("cli") or ""),
-        "time": str(row.get("time") or ""),
+        "time": _to_iso(dt) if dt else str(row.get("time") or ""),
+        "_dt": dt,
     }
 
 
 def _normalize_container(row):
+    dt = _parse_time(row.get("time"))
     otp_id = row.get("id")
     cli = row.get("platform")
     return {
@@ -161,7 +185,8 @@ def _normalize_container(row):
         "message": str(row.get("sms") or ""),
         "otp_id": "" if otp_id is None else str(otp_id),
         "cli": "" if cli is None else str(cli),
-        "time": str(row.get("time") or ""),
+        "time": _to_iso(dt) if dt else str(row.get("time") or ""),
+        "_dt": dt,
     }
 
 
@@ -186,7 +211,7 @@ def get_messages():
         if not isinstance(row, dict):
             continue
         item = _normalize_esim(row)
-        key = (item["number"], item["message"], item["time"])
+        key = (item["number"], item["message"])
         if key in seen:
             continue
         seen.add(key)
@@ -196,13 +221,20 @@ def get_messages():
         if not isinstance(row, dict):
             continue
         item = _normalize_container(row)
-        key = (item["number"], item["message"], item["time"])
+        key = (item["number"], item["message"])
         if key in seen:
             continue
         seen.add(key)
         merged.append(item)
 
-    merged.sort(key=lambda x: x.get("time", ""), reverse=True)
+    merged.sort(
+        key=lambda x: x["_dt"] if x["_dt"] is not None else datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+
+    for item in merged:
+        item.pop("_dt", None)
+
     last_time = merged[0]["time"] if merged and merged[0].get("time") else None
 
     payload = {
