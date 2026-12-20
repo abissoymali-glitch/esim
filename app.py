@@ -10,10 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 app = Flask(__name__)
 app.json.ensure_ascii = False
 
-API_URL = "https://esim-sms.com/api/messages/cdr"
-API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
+ESIM_URL = "https://esim-sms.com/api/messages/cdr"
+ESIM_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=3000&country=all&ssl=yes&anonymity=all"
+CONTAINER_URL = "http://194.238.28.236:8000/container"
 
 session = requests.Session()
 last_good_rows = []
@@ -52,20 +53,20 @@ def fetch_live_proxies():
     return []
 
 
-def _build_params():
+def _esim_params():
     start_date = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {"startDate": start_date, "pageSize": PAGE_SIZE}
 
 
-def _headers():
+def _esim_headers():
     return {
-        "X-API-Token": API_TOKEN,
+        "X-API-Token": ESIM_TOKEN,
         "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
 
 
-def _parse_response(response):
+def _parse_esim(response):
     if response.status_code != 200:
         return None
     try:
@@ -81,29 +82,29 @@ def _parse_response(response):
     return None
 
 
-def _try_proxy(proxy, params):
+def _try_esim_proxy(proxy, params):
     try:
         r = requests.get(
-            API_URL,
+            ESIM_URL,
             params=params,
-            headers=_headers(),
+            headers=_esim_headers(),
             proxies={"http": proxy, "https": proxy},
             timeout=2.0,
         )
-        return _parse_response(r)
+        return _parse_esim(r)
     except Exception:
         return None
 
 
-def fetch_recent():
+def fetch_esim():
     global last_good_rows
-    params = _build_params()
+    params = _esim_params()
     proxies = fetch_live_proxies()
     if not proxies:
         return last_good_rows
 
     with ThreadPoolExecutor(max_workers=25) as pool:
-        futures = [pool.submit(_try_proxy, p, params) for p in proxies]
+        futures = [pool.submit(_try_esim_proxy, p, params) for p in proxies]
         try:
             for fut in as_completed(futures, timeout=3.0):
                 try:
@@ -120,25 +121,89 @@ def fetch_recent():
     return last_good_rows
 
 
+def fetch_container():
+    try:
+        r = session.get(
+            CONTAINER_URL,
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+            timeout=2.5,
+        )
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        if not isinstance(data, list):
+            return []
+        data.sort(key=lambda x: x.get("time", ""), reverse=True)
+        return data[:2]
+    except Exception:
+        return []
+
+
+def _normalize_esim(row):
+    return {
+        "number": str(row.get("number") or ""),
+        "message": str(row.get("message") or ""),
+        "otp_id": str(row.get("otp_id") or ""),
+        "cli": str(row.get("cli") or ""),
+        "time": str(row.get("time") or ""),
+    }
+
+
+def _normalize_container(row):
+    otp_id = row.get("id")
+    cli = row.get("platform")
+    return {
+        "number": str(row.get("number") or ""),
+        "message": str(row.get("sms") or ""),
+        "otp_id": "" if otp_id is None else str(otp_id),
+        "cli": "" if cli is None else str(cli),
+        "time": str(row.get("time") or ""),
+    }
+
+
 @app.route("/messages", methods=["GET"])
 def get_messages():
-    rows = fetch_recent()
-    otps = []
-    for row in rows:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_esim = pool.submit(fetch_esim)
+        f_container = pool.submit(fetch_container)
+        try:
+            esim_rows = f_esim.result(timeout=4.0)
+        except Exception:
+            esim_rows = last_good_rows
+        try:
+            container_rows = f_container.result(timeout=4.0)
+        except Exception:
+            container_rows = []
+
+    merged = []
+    seen = set()
+
+    for row in esim_rows or []:
         if not isinstance(row, dict):
             continue
-        otps.append({
-            "number": str(row.get("number") or ""),
-            "message": str(row.get("message") or ""),
-            "otp_id": f'{row.get("number", "")}{int(time.time() * 1000)}',
-            "cli": str(row.get("cli") or ""),
-            "time": str(row.get("time") or ""),
-        })
-    otps.sort(key=lambda x: x.get("time", ""), reverse=True)
-    last_time = otps[0]["time"] if otps and otps[0].get("time") else None
+        item = _normalize_esim(row)
+        key = (item["number"], item["message"], item["time"])
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+
+    for row in container_rows or []:
+        if not isinstance(row, dict):
+            continue
+        item = _normalize_container(row)
+        key = (item["number"], item["message"], item["time"])
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+
+    merged.sort(key=lambda x: x.get("time", ""), reverse=True)
+    last_time = merged[0]["time"] if merged and merged[0].get("time") else None
+
     payload = {
         "meta": {"code": 200, "status": "ok"},
-        "data": {"otps": otps},
+        "data": {"otps": merged},
         "last_time": last_time,
     }
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -157,4 +222,4 @@ def index():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port) 
