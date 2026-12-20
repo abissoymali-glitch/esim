@@ -87,14 +87,14 @@ def _try_esim(proxy, params):
                 params=params,
                 headers=_esim_headers(),
                 proxies={"http": proxy, "https": proxy},
-                timeout=1.5,
+                timeout=1.2,
             )
         else:
             r = session.get(
                 ESIM_URL,
                 params=params,
                 headers=_esim_headers(),
-                timeout=1.5,
+                timeout=1.2,
             )
         return _parse_esim(r)
     except Exception:
@@ -110,7 +110,7 @@ def fetch_esim():
         futures = [pool.submit(_try_esim, p, params) for p in proxies[:3]]
         futures.append(pool.submit(_try_esim, None, params))
         try:
-            for fut in as_completed(futures, timeout=2.5):
+            for fut in as_completed(futures, timeout=1.8):
                 try:
                     res = fut.result(timeout=0)
                 except Exception:
@@ -193,34 +193,34 @@ def _normalize_container(row):
 @app.route("/messages", methods=["GET"])
 def get_messages():
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_esim = pool.submit(fetch_esim)
         f_container = pool.submit(fetch_container)
+        f_esim = pool.submit(fetch_esim)
         try:
-            esim_rows = f_esim.result(timeout=3.0)
-        except Exception:
-            esim_rows = last_good_esim
-        try:
-            container_rows = f_container.result(timeout=3.0)
+            container_rows = f_container.result(timeout=2.5)
         except Exception:
             container_rows = []
+        try:
+            esim_rows = f_esim.result(timeout=2.0)
+        except Exception:
+            esim_rows = []
 
     merged = []
     seen = set()
 
-    for row in esim_rows or []:
+    for row in container_rows or []:
         if not isinstance(row, dict):
             continue
-        item = _normalize_esim(row)
+        item = _normalize_container(row)
         key = (item["number"], item["message"])
         if key in seen:
             continue
         seen.add(key)
         merged.append(item)
 
-    for row in container_rows or []:
+    for row in esim_rows or []:
         if not isinstance(row, dict):
             continue
-        item = _normalize_container(row)
+        item = _normalize_esim(row)
         key = (item["number"], item["message"])
         if key in seen:
             continue
