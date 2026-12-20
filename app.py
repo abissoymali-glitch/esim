@@ -17,6 +17,7 @@ PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_
 CONTAINER_URL = "http://194.238.28.236:8000/container"
 
 session = requests.Session()
+last_good_esim = []
 
 
 def _extract_proxies(text):
@@ -30,7 +31,7 @@ def _extract_proxies(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 5:
+        if len(out) >= 15:
             break
     return out
 
@@ -39,7 +40,7 @@ def fetch_live_proxies():
     try:
         r = session.get(
             PROXY_API,
-            timeout=1.0,
+            timeout=1.2,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "text/plain, */*"},
         )
         if r.status_code == 200:
@@ -58,7 +59,7 @@ def _esim_headers():
     return {
         "X-API-Token": ESIM_TOKEN,
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
 
 
@@ -86,14 +87,14 @@ def _try_esim(proxy, params):
                 params=params,
                 headers=_esim_headers(),
                 proxies={"http": proxy, "https": proxy},
-                timeout=1.2,
+                timeout=1.4,
             )
         else:
             r = session.get(
                 ESIM_URL,
                 params=params,
                 headers=_esim_headers(),
-                timeout=1.2,
+                timeout=1.4,
             )
         return _parse_esim(r)
     except Exception:
@@ -101,25 +102,27 @@ def _try_esim(proxy, params):
 
 
 def fetch_esim():
+    global last_good_esim
     params = _esim_params()
     proxies = fetch_live_proxies()
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(_try_esim, p, params) for p in proxies[:3]]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_try_esim, p, params) for p in proxies[:6]]
         futures.append(pool.submit(_try_esim, None, params))
         try:
-            for fut in as_completed(futures, timeout=1.5):
+            for fut in as_completed(futures, timeout=2.2):
                 try:
                     res = fut.result(timeout=0)
                 except Exception:
                     continue
                 if res:
+                    last_good_esim = res
                     for f in futures:
                         f.cancel()
                     return res
         except Exception:
             pass
-    return []
+    return last_good_esim
 
 
 def _parse_time(val):
@@ -148,7 +151,7 @@ def fetch_container():
         r = session.get(
             CONTAINER_URL,
             headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
-            timeout=3.0,
+            timeout=2.5,
         )
         if r.status_code != 200:
             return []
@@ -195,8 +198,17 @@ def _normalize_container(row):
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
-    container_rows = fetch_container()
-    esim_rows = fetch_esim()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_container = pool.submit(fetch_container)
+        f_esim = pool.submit(fetch_esim)
+        try:
+            container_rows = f_container.result(timeout=3.0)
+        except Exception:
+            container_rows = []
+        try:
+            esim_rows = f_esim.result(timeout=3.5)
+        except Exception:
+            esim_rows = []
 
     merged = []
     seen = set()
