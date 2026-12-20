@@ -30,7 +30,7 @@ def _extract_proxies(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 10:
+        if len(out) >= 40:
             break
     return out
 
@@ -41,7 +41,7 @@ def fetch_live_proxies():
             PROXY_API,
             timeout=1.5,
             headers={
-                "User-Agent": "Mozilla/5.0",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Accept": "text/plain, */*",
             },
         )
@@ -53,7 +53,7 @@ def fetch_live_proxies():
 
 
 def _build_params():
-    start_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_date = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {"startDate": start_date, "pageSize": PAGE_SIZE}
 
 
@@ -61,7 +61,7 @@ def _headers():
     return {
         "X-API-Token": API_TOKEN,
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
 
 
@@ -88,7 +88,7 @@ def _try_proxy(proxy, params):
             params=params,
             headers=_headers(),
             proxies={"http": proxy, "https": proxy},
-            timeout=1.5,
+            timeout=2.0,
         )
         return _parse_response(r)
     except Exception:
@@ -102,10 +102,10 @@ def fetch_recent():
     if not proxies:
         return last_good_rows
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=25) as pool:
         futures = [pool.submit(_try_proxy, p, params) for p in proxies]
         try:
-            for fut in as_completed(futures, timeout=2.0):
+            for fut in as_completed(futures, timeout=3.0):
                 try:
                     res = fut.result(timeout=0)
                 except Exception:
