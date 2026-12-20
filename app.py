@@ -17,7 +17,6 @@ PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_
 CONTAINER_URL = "http://194.238.28.236:8000/container"
 
 session = requests.Session()
-last_good_esim = []
 
 
 def _extract_proxies(text):
@@ -40,7 +39,7 @@ def fetch_live_proxies():
     try:
         r = session.get(
             PROXY_API,
-            timeout=1.2,
+            timeout=1.0,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "text/plain, */*"},
         )
         if r.status_code == 200:
@@ -102,7 +101,6 @@ def _try_esim(proxy, params):
 
 
 def fetch_esim():
-    global last_good_esim
     params = _esim_params()
     proxies = fetch_live_proxies()
 
@@ -110,19 +108,18 @@ def fetch_esim():
         futures = [pool.submit(_try_esim, p, params) for p in proxies[:3]]
         futures.append(pool.submit(_try_esim, None, params))
         try:
-            for fut in as_completed(futures, timeout=1.8):
+            for fut in as_completed(futures, timeout=1.5):
                 try:
                     res = fut.result(timeout=0)
                 except Exception:
                     continue
                 if res:
-                    last_good_esim = res
                     for f in futures:
                         f.cancel()
                     return res
         except Exception:
             pass
-    return last_good_esim
+    return []
 
 
 def fetch_container():
@@ -192,17 +189,8 @@ def _normalize_container(row):
 
 @app.route("/messages", methods=["GET"])
 def get_messages():
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_container = pool.submit(fetch_container)
-        f_esim = pool.submit(fetch_esim)
-        try:
-            container_rows = f_container.result(timeout=2.5)
-        except Exception:
-            container_rows = []
-        try:
-            esim_rows = f_esim.result(timeout=2.0)
-        except Exception:
-            esim_rows = []
+    container_rows = fetch_container()
+    esim_rows = fetch_esim()
 
     merged = []
     seen = set()
