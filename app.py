@@ -17,7 +17,7 @@ PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_
 CONTAINER_URL = "http://194.238.28.236:8000/container"
 
 session = requests.Session()
-last_good_rows = []
+last_good_esim = []
 
 
 def _extract_proxies(text):
@@ -31,7 +31,7 @@ def _extract_proxies(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 40:
+        if len(out) >= 5:
             break
     return out
 
@@ -40,11 +40,8 @@ def fetch_live_proxies():
     try:
         r = session.get(
             PROXY_API,
-            timeout=1.5,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Accept": "text/plain, */*",
-            },
+            timeout=1.2,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "text/plain, */*"},
         )
         if r.status_code == 200:
             return _extract_proxies(r.text)
@@ -62,7 +59,7 @@ def _esim_headers():
     return {
         "X-API-Token": ESIM_TOKEN,
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": "Mozilla/5.0",
     }
 
 
@@ -82,43 +79,50 @@ def _parse_esim(response):
     return None
 
 
-def _try_esim_proxy(proxy, params):
+def _try_esim(proxy, params):
     try:
-        r = requests.get(
-            ESIM_URL,
-            params=params,
-            headers=_esim_headers(),
-            proxies={"http": proxy, "https": proxy},
-            timeout=2.0,
-        )
+        if proxy:
+            r = requests.get(
+                ESIM_URL,
+                params=params,
+                headers=_esim_headers(),
+                proxies={"http": proxy, "https": proxy},
+                timeout=1.5,
+            )
+        else:
+            r = session.get(
+                ESIM_URL,
+                params=params,
+                headers=_esim_headers(),
+                timeout=1.5,
+            )
         return _parse_esim(r)
     except Exception:
         return None
 
 
 def fetch_esim():
-    global last_good_rows
+    global last_good_esim
     params = _esim_params()
     proxies = fetch_live_proxies()
-    if not proxies:
-        return last_good_rows
 
-    with ThreadPoolExecutor(max_workers=25) as pool:
-        futures = [pool.submit(_try_esim_proxy, p, params) for p in proxies]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_try_esim, p, params) for p in proxies[:3]]
+        futures.append(pool.submit(_try_esim, None, params))
         try:
-            for fut in as_completed(futures, timeout=3.0):
+            for fut in as_completed(futures, timeout=2.5):
                 try:
                     res = fut.result(timeout=0)
                 except Exception:
                     continue
                 if res:
-                    last_good_rows = res
+                    last_good_esim = res
                     for f in futures:
                         f.cancel()
                     return res
         except Exception:
             pass
-    return last_good_rows
+    return last_good_esim
 
 
 def fetch_container():
@@ -126,7 +130,7 @@ def fetch_container():
         r = session.get(
             CONTAINER_URL,
             headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
-            timeout=2.5,
+            timeout=2.0,
         )
         if r.status_code != 200:
             return []
@@ -167,11 +171,11 @@ def get_messages():
         f_esim = pool.submit(fetch_esim)
         f_container = pool.submit(fetch_container)
         try:
-            esim_rows = f_esim.result(timeout=4.0)
+            esim_rows = f_esim.result(timeout=3.0)
         except Exception:
-            esim_rows = last_good_rows
+            esim_rows = last_good_esim
         try:
-            container_rows = f_container.result(timeout=4.0)
+            container_rows = f_container.result(timeout=3.0)
         except Exception:
             container_rows = []
 
@@ -222,4 +226,4 @@ def index():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port) 
+    app.run(host="0.0.0.0", port=port)
