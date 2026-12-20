@@ -15,7 +15,7 @@ API_URL = "https://esim-sms.com/api/messages/cdr"
 API_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 
-PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=5000&country=all&ssl=yes&anonymity=all"
+PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=3000&country=all&ssl=yes&anonymity=all"
 
 lock = Lock()
 session = requests.Session()
@@ -33,7 +33,7 @@ def _extract_proxies(text):
             continue
         seen.add(m)
         out.append(f"http://{m}")
-        if len(out) >= 150:
+        if len(out) >= 40:
             break
     return out
 
@@ -42,7 +42,7 @@ def fetch_live_proxies():
     try:
         r = session.get(
             PROXY_API,
-            timeout=3.5,
+            timeout=2.0,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Accept": "text/plain, */*",
@@ -91,7 +91,7 @@ def _try_proxy(proxy, params):
             params=params,
             headers=_headers(),
             proxies={"http": proxy, "https": proxy},
-            timeout=3.5,
+            timeout=1.8,
         )
         return _parse_response(r)
     except Exception:
@@ -120,10 +120,10 @@ def fetch_recent():
             return res
         return None
 
-    with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = [pool.submit(worker, p) for p in proxies]
+    with ThreadPoolExecutor(max_workers=15) as pool:
+        futures = [pool.submit(worker, p) for p in proxies[:15]]
         try:
-            for fut in as_completed(futures, timeout=7.5):
+            for fut in as_completed(futures, timeout=2.5):
                 try:
                     fut.result(timeout=0)
                 except Exception:
