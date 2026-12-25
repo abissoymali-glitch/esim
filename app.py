@@ -20,6 +20,8 @@ NUMBERPANEL_URL = "https://numberpanel.tech/api/otp?count=8"
 
 session = requests.Session()
 last_good_esim = []
+last_good_numberpanel = []
+last_good_container = []
 
 
 def _extract_proxies(text):
@@ -149,58 +151,61 @@ def _to_iso(dt):
 
 
 def fetch_container():
+    global last_good_container
     try:
         r = session.get(
             CONTAINER_URL,
             headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
             timeout=2.5,
         )
-        if r.status_code != 200:
-            return []
-        data = r.json()
-        if not isinstance(data, list):
-            return []
-        data.sort(
-            key=lambda x: (
-                int(x.get("id") or 0),
-                _parse_time(x.get("time")) or datetime.min.replace(tzinfo=timezone.utc),
-            ),
-            reverse=True,
-        )
-        return data[:8]
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data:
+                data.sort(
+                    key=lambda x: (
+                        int(x.get("id") or 0),
+                        _parse_time(x.get("time")) or datetime.min.replace(tzinfo=timezone.utc),
+                    ),
+                    reverse=True,
+                )
+                last_good_container = data[:8]
+                return last_good_container
     except Exception:
-        return []
+        pass
+    return last_good_container[:8]
 
 
 def fetch_numberpanel():
+    global last_good_numberpanel
     try:
         r = session.get(
             NUMBERPANEL_URL,
             headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
             timeout=2.5,
         )
-        if r.status_code != 200:
-            return []
-        data = r.json()
-        if not isinstance(data, list):
-            return []
-        out = []
-        for row in data:
-            if isinstance(row, list) and len(row) >= 4:
-                out.append({
-                    "platform": str(row[0] or ""),
-                    "number": str(row[1] or ""),
-                    "message": str(row[2] or ""),
-                    "time": str(row[3] or ""),
-                    "country": str(row[4] or "").strip() if len(row) > 4 else "",
-                })
-        out.sort(
-            key=lambda x: _parse_time(x.get("time")) or datetime.min.replace(tzinfo=timezone.utc),
-            reverse=True,
-        )
-        return out[:8]
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data:
+                out = []
+                for row in data:
+                    if isinstance(row, list) and len(row) >= 4:
+                        out.append({
+                            "platform": str(row[0] or ""),
+                            "number": str(row[1] or ""),
+                            "message": str(row[2] or ""),
+                            "time": str(row[3] or ""),
+                            "country": str(row[4] or "").strip() if len(row) > 4 else "",
+                        })
+                if out:
+                    out.sort(
+                        key=lambda x: _parse_time(x.get("time")) or datetime.min.replace(tzinfo=timezone.utc),
+                        reverse=True,
+                    )
+                    last_good_numberpanel = out[:8]
+                    return last_good_numberpanel
     except Exception:
-        return []
+        pass
+    return last_good_numberpanel[:8]
 
 
 def _normalize_esim(row):
@@ -252,43 +257,56 @@ def get_messages():
         try:
             container_rows = f_container.result(timeout=3.0)
         except Exception:
-            container_rows = []
+            container_rows = last_good_container[:8]
         try:
             esim_rows = f_esim.result(timeout=3.5)
         except Exception:
-            esim_rows = []
+            esim_rows = last_good_esim
         try:
             numberpanel_rows = f_numberpanel.result(timeout=3.0)
         except Exception:
-            numberpanel_rows = []
+            numberpanel_rows = last_good_numberpanel[:8]
 
+    # --- Container: her zaman 8 ---
+    container_items = []
+    for row in (container_rows or [])[:8]:
+        if isinstance(row, dict):
+            container_items.append(_normalize_container(row))
+
+    # --- Numberpanel: her zaman 8 ---
+    numberpanel_items = []
+    for row in (numberpanel_rows or [])[:8]:
+        if isinstance(row, dict):
+            numberpanel_items.append(_normalize_numberpanel(row))
+
+    # --- ESIM: sınırsız ---
+    esim_items = []
+    for row in (esim_rows or []):
+        if isinstance(row, dict):
+            esim_items.append(_normalize_esim(row))
+
+    # --- Dedupe: container + numberpanel + esim ---
     merged = []
     seen = set()
 
-    for row in container_rows or []:
-        if not isinstance(row, dict):
-            continue
-        item = _normalize_container(row)
+    # önce container (8)
+    for item in container_items:
         key = (item["number"], item["message"])
         if key in seen:
             continue
         seen.add(key)
         merged.append(item)
 
-    for row in esim_rows or []:
-        if not isinstance(row, dict):
-            continue
-        item = _normalize_esim(row)
+    # sonra numberpanel (8) — container ile çakışsa bile yeni olanları ekle
+    for item in numberpanel_items:
         key = (item["number"], item["message"])
         if key in seen:
             continue
         seen.add(key)
         merged.append(item)
 
-    for row in numberpanel_rows or []:
-        if not isinstance(row, dict):
-            continue
-        item = _normalize_numberpanel(row)
+    # sonra esim (sınırsız)
+    for item in esim_items:
         key = (item["number"], item["message"])
         if key in seen:
             continue
