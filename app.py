@@ -4,6 +4,7 @@ import time
 import json
 import os
 import re
+import html
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -15,6 +16,7 @@ ESIM_TOKEN = "AGT-Aap2ftnfmbkAwDL6SdMZPvj9IRyV1y2N"
 PAGE_SIZE = 500
 PROXY_API = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=3000&country=all&ssl=yes&anonymity=all"
 CONTAINER_URL = "http://194.238.28.236:8000/container"
+NUMBERPANEL_URL = "https://numberpanel.tech/api/otp?count=8"
 
 session = requests.Session()
 last_good_esim = []
@@ -165,7 +167,38 @@ def fetch_container():
             ),
             reverse=True,
         )
-        return data[:4]
+        return data[:8]
+    except Exception:
+        return []
+
+
+def fetch_numberpanel():
+    try:
+        r = session.get(
+            NUMBERPANEL_URL,
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+            timeout=2.5,
+        )
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        if not isinstance(data, list):
+            return []
+        out = []
+        for row in data:
+            if isinstance(row, list) and len(row) >= 4:
+                out.append({
+                    "platform": str(row[0] or ""),
+                    "number": str(row[1] or ""),
+                    "message": str(row[2] or ""),
+                    "time": str(row[3] or ""),
+                    "country": str(row[4] or "").strip() if len(row) > 4 else "",
+                })
+        out.sort(
+            key=lambda x: _parse_time(x.get("time")) or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
+        return out[:8]
     except Exception:
         return []
 
@@ -196,11 +229,26 @@ def _normalize_container(row):
     }
 
 
+def _normalize_numberpanel(row):
+    msg = html.unescape(str(row.get("message") or "")).replace("\r\n", "\n").strip()
+    dt = _parse_time(row.get("time"))
+    return {
+        "number": str(row.get("number") or ""),
+        "message": msg,
+        "otp_id": "",
+        "cli": str(row.get("platform") or ""),
+        "country": str(row.get("country") or ""),
+        "time": _to_iso(dt) if dt else str(row.get("time") or ""),
+        "_dt": dt,
+    }
+
+
 @app.route("/messages", methods=["GET"])
 def get_messages():
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         f_container = pool.submit(fetch_container)
         f_esim = pool.submit(fetch_esim)
+        f_numberpanel = pool.submit(fetch_numberpanel)
         try:
             container_rows = f_container.result(timeout=3.0)
         except Exception:
@@ -209,6 +257,10 @@ def get_messages():
             esim_rows = f_esim.result(timeout=3.5)
         except Exception:
             esim_rows = []
+        try:
+            numberpanel_rows = f_numberpanel.result(timeout=3.0)
+        except Exception:
+            numberpanel_rows = []
 
     merged = []
     seen = set()
@@ -227,6 +279,16 @@ def get_messages():
         if not isinstance(row, dict):
             continue
         item = _normalize_esim(row)
+        key = (item["number"], item["message"])
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+
+    for row in numberpanel_rows or []:
+        if not isinstance(row, dict):
+            continue
+        item = _normalize_numberpanel(row)
         key = (item["number"], item["message"])
         if key in seen:
             continue
